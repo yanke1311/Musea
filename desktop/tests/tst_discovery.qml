@@ -1,0 +1,233 @@
+import QtQuick
+import QtQuick.Layouts
+import QtTest
+import "../qml" as Musea
+
+TestCase {
+    name: "DiscoveryGeometry"
+    when: windowShown
+    width: 1280
+    height: 840
+
+    GridLayout {
+        id: grid
+        width: 940
+        columns: 3
+        rowSpacing: 20
+        Repeater {
+            id: cards
+            model: 6
+            Musea.VideoCard {
+                cardData: ({title: "测试视频 · 一段较长的文字", author: "UP 主", duration: "5:10"})
+            }
+        }
+    }
+
+    Musea.HomePage {
+        id: home
+        controller: QtObject {
+            property var discoveryRows: Array.from({length: 8}, (_, index) => ({
+                title: "音乐视频 " + index, bvid: String(index), author: "演唱者", cover: ""
+            }))
+            property var relatedRows: []
+            property bool busy: false
+            property bool discoveryBusy: false
+            property string currentBvid: ""
+            property int currentEntryId: 0
+            property string discoveryError: ""
+        }
+        width: 1030
+        height: 650
+    }
+
+    QtObject {
+        id: themePrefs
+        property string themeId: "mint"
+        property bool lyricsVisible: true
+        property bool reduceMotion: false
+        property int lyricSizeIndex: 1
+    }
+    Binding { target: Musea.ThemePalette; property: "themeId"; value: themePrefs.themeId }
+    Musea.Theme { id: activeTheme }
+    Musea.TopBar {
+        id: toolbar
+        width: 800
+        height: 64
+        z: 1
+        controller: home.controller
+        onThemeSelected: themeId => themePrefs.themeId = themeId
+    }
+    Musea.SettingsDialog {
+        id: settings
+        preferences: themePrefs
+        controller: QtObject {
+            property int playOrder: 0
+            property bool canSetPlayOrder: true
+            property real volume: 0.5
+        }
+    }
+
+    QtObject {
+        id: mockUpdates
+        property int requests: 0
+        property bool checking: false
+        property string status: ""
+        property string releaseNotes: ""
+        property url releaseUrl: ""
+        function check() {
+            requests++
+            checking = true
+            status = "正在检查更新…"
+        }
+    }
+
+    function test_settingsUpdateButtonShowsProgressAndReleaseLink() {
+        settings.updates = mockUpdates
+        settings.open()
+        try {
+            const check = findChild(settings.contentItem, "checkForUpdates")
+            const openRelease = findChild(settings.contentItem, "openUpdateRelease")
+            const notes = findChild(settings.contentItem, "updateReleaseNotes")
+            tryVerify(() => check.visible)
+            verify(!openRelease.visible)
+            mouseClick(check)
+            compare(mockUpdates.requests, 1)
+            verify(!check.enabled)
+            mockUpdates.status = "发现新版本 1.10.0。"
+            mockUpdates.releaseUrl = "https://github.com/yanke1311/Musea/releases/tag/v1.10.0"
+            mockUpdates.releaseNotes = "测试版更新说明"
+            mockUpdates.checking = false
+            tryVerify(() => openRelease.visible)
+            verify(notes.visible)
+            verify(check.enabled)
+        } finally {
+            settings.close()
+            settings.updates = null
+        }
+    }
+
+    function test_bannerChangesDayAndCanCycleCachedCandidates() {
+        const original = home.controller.discoveryRows
+        try {
+            home.dayNumber = 0
+            compare(home.featured.bvid, "0")
+            home.dayNumber = 1
+            compare(home.featured.bvid, "1")
+            home.controller.relatedRows = [original[1], original[2], original[3]]
+            compare(home.featuredPool.length, original.length)
+            const next = findChild(home, "nextFeatured")
+            verify(next)
+            for (let index = 2; index <= original.length; index++) {
+                next.clicked()
+                compare(home.featured.bvid, String(index % original.length))
+            }
+            verify(home.featuredTiles.every(row => row.bvid !== home.featured.bvid))
+        } finally {
+            home.controller.discoveryRows = original
+            home.controller.relatedRows = []
+            home.chosenBvid = ""
+            home.syncFeaturedDate()
+        }
+    }
+
+    function test_artistCardsRotateAndSearchTheDisplayedArtist() {
+        const extras = findChild(home, "homeExtras")
+        let query = ""
+        const capture = keyword => query = keyword
+        home.trySearch.connect(capture)
+        try {
+            home.dayNumber = 0
+            verify(extras.artists.length >= 24)
+            const first = findChild(extras, "artistTile")
+            verify(first)
+            first.clicked()
+            compare(query, first.modelData.name + " 音乐")
+            compare(extras.artistStart, 0)
+            extras.artistOffset++
+            compare(extras.artistStart, 6)
+            const previous = extras.letter.song
+            extras.letterOffset++
+            verify(extras.letter.song !== previous)
+            verify(extras.letter.artist.length > 0)
+        } finally {
+            extras.artistOffset = 0
+            extras.letterOffset = 0
+            home.syncFeaturedDate()
+            home.trySearch.disconnect(capture)
+        }
+    }
+
+    function test_themeSwitchUpdatesTheSharedPalette() {
+        settings.open()
+        tryCompare(settings, "opened", true)
+        try {
+            compare(activeTheme.accent, Musea.ThemePalette.themes[0].accent)
+            const options = findChild(settings.contentItem, "themeOptions")
+            verify(options)
+            const expected = ["ocean", "dusk", "amber"]
+            for (let index = 0; index < expected.length; index++) {
+                const button = options.itemAt(index + 1)
+                verify(button)
+                mouseClick(button)
+                compare(themePrefs.themeId, expected[index])
+                compare(activeTheme.accent, Musea.ThemePalette.themes[index + 1].accent)
+                verify(button.checked)
+            }
+        } finally {
+            themePrefs.themeId = "mint"
+            settings.close()
+        }
+    }
+
+    function test_toolbarThemeMenuSharesSelectionWithSettings() {
+        const button = findChild(toolbar, "quickThemeButton")
+        const menu = findChild(button, "quickThemeMenu")
+        try {
+            button.clicked()
+            tryCompare(menu, "opened", true)
+            compare(menu.count, 4)
+            verify(menu.itemAt(0).checked)
+            mouseClick(menu.itemAt(2))
+            tryCompare(menu, "opened", false)
+            compare(themePrefs.themeId, "dusk")
+            compare(activeTheme.accent, Musea.ThemePalette.themes[2].accent)
+            tryCompare(button, "activeFocus", true)
+            settings.open()
+            tryCompare(settings, "opened", true)
+            verify(findChild(settings.contentItem, "themeOptions").itemAt(2).checked)
+        } finally {
+            settings.close()
+            menu.close()
+            themePrefs.themeId = "mint"
+        }
+    }
+
+    function test_featuredRowAlignsAtBothWidths() {
+        const reel = findChild(home, "featuredReel")
+        const hero = findChild(home, "featuredHero")
+        for (const width of [1030, 774]) {
+            home.width = width
+            tryCompare(reel, "width", width - 64)
+            tryVerify(() => {
+                const tile = findChild(home, "featuredTile")
+                return tile && tile.height === hero.height && tile.width > 0
+                    && hero.x + hero.width + 3 * (16 + tile.width) <= reel.width
+            })
+            const tile = findChild(home, "featuredTile")
+            compare(hero.y, tile.y)
+            compare(hero.height, tile.height)
+        }
+    }
+
+    function test_rowsDoNotOverlap() {
+        for (const width of [720, 940]) {
+            grid.width = width
+            wait(50)
+            const first = cards.itemAt(0)
+            const next = cards.itemAt(3)
+            verify(first.height > 80)
+            verify(next.y >= first.y + first.height + grid.rowSpacing - 1)
+            verify(first.contentItem.implicitHeight <= first.height)
+        }
+    }
+}

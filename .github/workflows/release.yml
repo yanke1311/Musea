@@ -1,0 +1,214 @@
+name: Desktop release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build_windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install verified Qt 6.12 SDK
+        run: ./packaging/windows/install-qt.ps1 -Destination "$env:RUNNER_TEMP/MuseaQt"
+      - name: Select Rust toolchain
+        run: |
+          rustup toolchain install 1.94.1 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup override set 1.94.1
+      - name: Configure and verify version
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: |
+          if ($env:RELEASE_TAG -and $env:RELEASE_TAG -notmatch '\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
+            throw "Expected a stable tag such as v0.1.0."
+          }
+          cmake -S . -B build-musea -G "Visual Studio 17 2022" -A x64 "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $version = (Get-Content build-musea/musea-version.txt -Raw).Trim()
+          if ($env:RELEASE_TAG -and $env:RELEASE_TAG -cne "v$version") {
+            throw "Tag $env:RELEASE_TAG does not match CMake version $version."
+          }
+      - name: Test Rust core
+        run: cargo test --workspace --locked
+      - name: Build and test desktop
+        run: |
+          cmake --build build-musea --config Release --parallel --target Musea musea_startup_cache_test musea_update_checker_test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ./build-musea/Release/musea_startup_cache_test.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ./build-musea/Release/musea_update_checker_test.exe
+      - name: Test QML interface
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_QUICK_BACKEND: software
+          QT_QUICK_CONTROLS_STYLE: Basic
+        run: |
+          $runner = Join-Path $env:QT_ROOT_DIR 'bin/qmltestrunner.exe'
+          $testRun = Start-Process $runner -ArgumentList '-input desktop/tests -o build-musea/qml-tests.log,txt' -WindowStyle Hidden -Wait -PassThru
+          Get-Content build-musea/qml-tests.log
+          exit $testRun.ExitCode
+      - name: Build installer
+        run: ./packaging/windows/package.ps1 -BuildDirectory build-musea
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: build-musea/dist/Musea-*-windows-x64-setup.exe
+          if-no-files-found: error
+          overwrite: true
+
+  build_unix:
+    name: Build ${{ matrix.platform }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            arch: x64
+            runner: ubuntu-24.04
+          - platform: macos
+            arch: arm64
+            runner: macos-15
+          - platform: macos
+            arch: x64
+            runner: macos-15-intel
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build and runtime dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y ninja-build patchelf libarchive-tools \
+            libgl1-mesa-dev libxkbcommon-dev libxkbcommon-x11-0 libxcb-cursor0 \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 \
+            libxcb-shape0 libxcb-xkb1 libpulse0 libasound2t64 fonts-noto-cjk xvfb xauth
+      - name: Set macOS deployment target
+        if: runner.os == 'macOS'
+        run: echo "MACOSX_DEPLOYMENT_TARGET=14.4" >> "$GITHUB_ENV"
+      - name: Install verified Qt 6.12 SDK
+        run: |
+          qt="$RUNNER_TEMP/MuseaQt"
+          bash packaging/unix/install-qt.sh "${{ matrix.platform }}" "$qt"
+          echo "QT_ROOT_DIR=$qt" >> "$GITHUB_ENV"
+      - name: Select Rust toolchain
+        run: |
+          rustup toolchain install 1.94.1 --profile minimal
+          rustup override set 1.94.1
+      - name: Configure and verify version
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: |
+          if [[ -n "$RELEASE_TAG" && ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Expected a stable tag such as v0.1.0." >&2
+            exit 1
+          fi
+          cmake -S . -B build-musea -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$QT_ROOT_DIR"
+          version="$(<build-musea/musea-version.txt)"
+          if [[ -n "$RELEASE_TAG" && "$RELEASE_TAG" != "v$version" ]]; then
+            echo "Tag $RELEASE_TAG does not match CMake version $version." >&2
+            exit 1
+          fi
+      - name: Test Rust core
+        run: cargo test --workspace --locked
+      - name: Build and test desktop
+        run: |
+          cmake --build build-musea --config Release --parallel --target Musea musea_startup_cache_test musea_update_checker_test
+          ./build-musea/musea_startup_cache_test
+          ./build-musea/musea_update_checker_test
+      - name: Test QML interface
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_QUICK_BACKEND: software
+          QT_QUICK_CONTROLS_STYLE: Basic
+        run: |
+          for runner in "$QT_ROOT_DIR"/{bin,libexec}/{qmltestrunner,qmltestrunner.app/Contents/MacOS/qmltestrunner}; do
+            if [[ -x "$runner" ]]; then
+              "$runner" -input desktop/tests
+              exit 0
+            fi
+          done
+          echo "Could not find Qt QML test runner." >&2
+          exit 1
+      - name: Package native release
+        run: bash packaging/unix/package.sh build-musea
+      - name: Smoke-test Linux archive
+        if: runner.os == 'Linux'
+        run: |
+          version="$(<build-musea/musea-version.txt)"
+          name="Musea-$version-linux-x64"
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          tar -xzf "build-musea/dist/$name.tar.gz" -C "$work"
+          xcb_plugin="$(find "$work/$name" -path '*/platforms/libqxcb.so' -print -quit)"
+          test -f "$xcb_plugin"
+          dependencies="$(ldd "$xcb_plugin")"
+          if [[ "$dependencies" == *"not found"* ]]; then
+            printf 'Unresolved Qt XCB plugin dependencies:\n%s\n' "$dependencies" >&2
+            exit 1
+          fi
+          result=0
+          xvfb-run -a env QT_DEBUG_PLUGINS=1 QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software XDG_DATA_HOME="$work/data" \
+            timeout 8s "$work/$name/bin/Musea" > "$work/startup.log" 2>&1 || result=$?
+          cat "$work/startup.log"
+          test "$result" -eq 124
+          test -f "$work/data/Musea/data/musea.db"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}-${{ matrix.arch }}
+          path: build-musea/dist/Musea-*-${{ matrix.platform }}-${{ matrix.arch }}.*
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: [build_windows, build_unix]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Publish the complete desktop release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          prefix="dist/Musea-${RELEASE_TAG#v}"
+          assets=(
+            "$prefix-windows-x64-setup.exe"
+            "$prefix-linux-x64.tar.gz"
+            "$prefix-macos-arm64.dmg"
+            "$prefix-macos-x64.dmg"
+          )
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+          done
+          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft); then
+            if [[ "$draft" != true ]]; then
+              echo "Release $RELEASE_TAG is already published."
+              exit 0
+            fi
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            gh release edit "$RELEASE_TAG" --draft=false --prerelease=false
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --generate-notes
+          fi
