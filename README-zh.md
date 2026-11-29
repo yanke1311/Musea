@@ -1,0 +1,71 @@
+<p align="center">
+  <img src="desktop/icons/musea.png" width="120" alt="幕声 Musea">
+</p>
+
+<h1 align="center">幕声 Musea</h1>
+
+<p align="center">
+  以 B 站视频音轨为核心的独立桌面音乐客户端
+</p>
+
+<p align="center">
+  <a href="https://github.com/yanke1311/Musea/releases/latest"><img src="https://img.shields.io/github/v/release/yanke1311/Musea?logo=github" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey" alt="Platform">
+</p>
+
+[English](README.md)
+
+搜索视频、播放音频、管理播放队列和本地歌单。无需 WebView，也不依赖浏览器内核，Qt Quick 原生界面，浅色三栏布局与沉浸式播放页。支持 Windows、macOS 和 Linux。
+
+## 下载
+
+安装包在 [Releases](https://github.com/yanke1311/Musea/releases/latest) 提供：
+
+| 平台 | 安装包 |
+|---|---|
+| Windows x64 | `Musea-<版本>-windows-x64-setup.exe` |
+| Linux x64（Ubuntu 24.04 构建） | `Musea-<版本>-linux-x64.tar.gz` |
+| macOS Apple Silicon | `Musea-<版本>-macos-arm64.dmg` |
+| macOS Intel | `Musea-<版本>-macos-x64.dmg` |
+
+以下功能以当前源码为准，不代表 [Releases](https://github.com/yanke1311/Musea/releases/latest) 中的安装包已包含这些改动。`v0.1.1` 不含红心收藏，且仅 Windows x64 提供「设置 → 检查更新」。当前源码在 Windows、macOS 和 Linux 都提供该入口，可打开发布页手动下载。首次启动无需登录即可浏览音乐精选。
+
+### 升级与回退
+
+- `v0.1.0` 的数据库、外观设置和封面缓存不再自动导入，原文件不会被删除。
+- 从 `v0.1.1` 升级时，新版会原地更新 `musea.db`。首次运行新版前，请退出 Musea 并备份整个 `Musea/data/` 目录。Windows 通常位于 `%LOCALAPPDATA%\Musea\data\`，macOS 位于 `~/Library/Application Support/Musea/data/`，Linux 位于 `$XDG_DATA_HOME/Musea/data/`（默认 `~/.local/share/Musea/data/`）。
+- `v0.1.1` 无法打开已升级的数据库。回退时，请退出新版，另外保存新版数据，再恢复升级前的备份；备份后新增的收藏或队列变化不会出现在旧版中。
+
+## 功能
+
+| 能力 | 说明 |
+|---|---|
+| 音乐发现 | 首页展示音乐精选、精选艺人、音乐 UP 主推荐、听歌来信；推荐不可用时仍可浏览精选 |
+| 搜索 | 按歌名、歌手或 UP 主搜索 B 站视频，支持翻页 |
+| 链接导入 | 粘贴 BV 号或完整视频链接，可指定导入某一分 P |
+| 播放 | 播放／暂停、拖动进度、上下首、音量、播放顺序；重启后恢复队列、进度与音量 |
+| 选集 | 查看同一 BV 的分 P 列表，点播单 P 或整组入队 |
+| 歌单与收藏 | 本地 SQLite 歌单；播放条、队列和首页推荐可加红心，收藏页支持播放全部 |
+| 评论 | 播放页分页查看视频评论及回复，未登录提示扫码 |
+| 字幕 | 读取 B 站已有 AI 或 CC 字幕；受限字幕扫码登录后重试 |
+| 歌词 | 置顶桌面歌词；沉浸页可从 LRCLIB 按歌名／演唱者／时长匹配同步歌词 |
+| 登录 | 应用内扫码登录 B 站；macOS 和 Windows 通过系统凭据库恢复登录态 |
+| 界面 | 浅色三栏布局、沉浸式播放页（封面柔化背景、旋转唱片）、可切换主题与减少动效 |
+
+## 技术架构
+
+- **Rust 核心（`core/`）**：B 站搜索与音源解析、loopback 媒体代理、播放会话状态机、队列与 SQLite 存储。无 Qt 依赖。
+- **C++ 适配层（`desktop/*.cpp`）**：Qt 对象／线程／模型与 Rust 核心之间的桥接，使用 `cxx` 生成绑定；独立 Worker 线程跑网络与数据库，不阻塞 GUI。
+- **Qt 6 / QML（`desktop/qml/`）**：窗口、界面与 Qt Multimedia 播放器。
+- **构建**：CMake + Cargo，用 Corrosion 把 Rust 静态库接入 CMake 目标。GitHub Actions 在三大原生平台上构建、测试并打包（`.github/workflows/release.yml`），各平台打包脚本见 `packaging/`。
+
+## 声明
+
+- 本项目与哔哩哔哩官方无关，仅供学习交流，使用时请遵守平台相关条款。
+- 音源与元数据依赖 B 站公开接口，接口或版权策略变动可能影响功能。
+- 歌单、队列和设置保存在本地用户数据目录；登录凭据保存在系统凭据库（Linux 除外）。
+
+## 许可证
+
+本项目以 [MIT](LICENSE) 许可证发布。内嵌的思源黑体依 SIL Open Font License 授权，许可文本见 `desktop/fonts/OFL-Source-Han-Sans.txt`。
