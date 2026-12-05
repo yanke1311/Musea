@@ -1,0 +1,1804 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MeloX 桌面端 · 亮色复现学习版</title>
+<style>
+/* ============================================================
+   MeloX Desktop UI 复现学习版（亮色主题）
+   布局骨架来源：MeloX-Windows desktop 模式实机截图
+   - 左侧栏 199px（源码 DesktopMetrics.Sidebar = 199）
+   - 底部播放器胶囊 700×54，距底 10px（PlayerWidth/Height/Bottom）
+   - 右侧面板：队列 258px（Inspector）、歌词 360px（LyricsInspector）
+   - 面板出入 280ms（源码 MeloXApp 面板时长）
+   配色来源：亮色实机截图取样
+   - 页面 #F6F6F6 / 侧栏 #EFEFF1 / 强调红 #FF303C
+   - iOS 系统蓝 #0A84FF / 连续圆角三档 16/22/28
+   ============================================================ */
+
+/* ---------- 设计变量：对应 MeloXColors.kt 亮色段 ---------- */
+:root {
+  /* 表面 */
+  --page-bg: #F6F6F6;
+  --sidebar-bg: #EFEFF1;
+  --panel-bg: #FBFBFC;
+  --card-bg: #FFFFFF;
+  --hover-bg: #E9E9EC;
+  --separator: rgba(60, 60, 67, 0.29);
+
+  /* 文本（iOS 亮色语义色） */
+  --text-1: #17171A;
+  --text-2: #5D5D66;
+  --text-3: #9A9AA2;
+
+  /* 品牌（源码：netease #FF2442，实机红 pill 取样 #FF303C） */
+  --accent: #FF303C;
+  --accent-deep: #E6202C;
+  --accent-soft: rgba(255, 48, 60, 0.12);
+  --blue: #007AFF;
+  --green: #34C759;
+
+  /* 玻璃（亮色玻璃 = 白@12%，暗色用白@5%，这里复现亮色） */
+  --glass-light: rgba(255, 255, 255, 0.62);
+  --glass-border: rgba(255, 255, 255, 0.55);
+  --glass-shadow: 0 8px 32px rgba(23, 23, 26, 0.14);
+
+  /* 连续圆角档位（MeloXShapes: compact 16 / card 22 / largeCard 28 / sheet 36） */
+  --r-compact: 16px;
+  --r-card: 16px;
+  --r-large: 20px;
+  --r-pill: 999px;
+
+  /* 动效（MeloXMotion.kt 精确移植值） */
+  --spring-panel: cubic-bezier(0.2, 0.9, 0.3, 1) 280ms;
+  --spring-soft: cubic-bezier(0.4, 0, 0.2, 1) 320ms;
+  --press-spring: cubic-bezier(0.34, 1.56, 0.64, 1) 300ms;
+
+  --sidebar-w: 199px;
+  --player-h: 54px;
+}
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { height: 100%; overflow: hidden; }
+body {
+  font-family: "SF Pro Text", -apple-system, "PingFang SC", "Segoe UI", sans-serif;
+  background: var(--page-bg);
+  color: var(--text-1);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+/* ================= 应用壳：侧栏 + 内容 + 底部播放器 ================= */
+.app {
+  display: grid;
+  grid-template-columns: var(--sidebar-w) 1fr;
+  grid-template-rows: 1fr auto;
+  grid-template-areas: "sidebar content" "sidebar playerbar";
+  height: 100vh;
+}
+
+/* ---------- 左侧栏：199px，浅灰底，整块圆角浮动（实机：侧栏是圆角面板） ---------- */
+.sidebar {
+  grid-area: sidebar;
+  margin: 8px 0 8px 8px;              /* 源码：侧栏外距 8 */
+  background: var(--sidebar-bg);
+  border-radius: var(--r-large);
+  display: flex;
+  flex-direction: column;
+  padding: 14px 10px 12px;
+  overflow: hidden;
+}
+.side-search {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 12px;
+  border-radius: var(--r-pill);
+  color: var(--text-2); font-size: 13px;
+  cursor: pointer;
+  transition: background var(--spring-soft);
+}
+.side-search:hover { background: rgba(0,0,0,0.05); }
+.side-nav { margin-top: 10px; display: flex; flex-direction: column; gap: 2px; }
+
+.side-item {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--r-compact);
+  font-weight: 600; font-size: 13px;
+  color: var(--text-1);
+  cursor: pointer;
+  position: relative;
+  transition: background 180ms ease, transform var(--press-spring);
+}
+.side-item svg { width: 17px; height: 17px; flex: none; }
+.side-item:hover { background: rgba(0,0,0,0.055); }
+.side-item:active { transform: scale(0.97); }          /* MeloXMotion.interactivePress */
+.side-item.selected {
+  background: var(--accent-deep); color: #fff;
+  box-shadow: 0 3px 10px rgba(255, 48, 60, 0.35);
+}
+.side-item.disabled { color: #7C7C85; cursor: default; }
+.side-item.disabled:hover { background: none; }
+
+.side-section {
+  margin: 16px 12px 6px;
+  font-size: 11.5px; font-weight: 600;
+  color: var(--text-2); letter-spacing: 0.3px;
+}
+
+.side-footer {
+  margin-top: auto;
+  border-top: 1px solid var(--separator);
+  padding-top: 10px;
+  display: flex; flex-direction: column; gap: 2px;
+}
+.account-chip {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 12px; border-radius: var(--r-compact);
+  cursor: pointer; transition: background 180ms ease;
+}
+.account-chip:hover { background: rgba(0,0,0,0.05); }
+.avatar {
+  width: 24px; height: 24px; border-radius: 50%;
+  background: var(--blue); color: #fff;
+  display: grid; place-items: center;
+  font-size: 12px; font-weight: 700;
+}
+
+/* ---------- 内容区 ---------- */
+.content {
+  grid-area: content;
+  overflow-y: auto;
+  padding: 34px 52px 30px;             /* 源码：首页横向留白 52 */
+  scroll-behavior: smooth;
+}
+.content::-webkit-scrollbar { width: 8px; }
+.content::-webkit-scrollbar-thumb { background: rgba(0,0,0,0.14); border-radius: 4px; }
+.content::-webkit-scrollbar-track { background: transparent; }
+
+.page-title {
+  font-size: 40px; font-weight: 800; letter-spacing: -0.5px;
+  margin-bottom: 4px;
+}
+.page-greet { color: var(--text-2); font-size: 15px; margin-bottom: 26px; }
+
+.section-head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  margin: 26px 0 14px;
+}
+.section-head h2 { font-size: 20px; font-weight: 700; letter-spacing: -0.2px; }
+.section-more { font-size: 13px; color: var(--text-2); cursor: pointer; }
+.section-more:hover { color: var(--text-1); }
+
+/* Hero 卡组：3:4 竖卡、间隔 20（源码 hero 尺寸规则） */
+.hero-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 20px;
+}
+.hero-card {
+  aspect-ratio: 3 / 4;
+  border-radius: var(--r-card);
+  padding: 18px;
+  color: #fff;
+  display: flex; flex-direction: column;
+  position: relative;
+  overflow: hidden;
+  cursor: pointer;
+  transition: transform var(--press-spring), box-shadow var(--spring-soft);
+  box-shadow: 0 6px 20px rgba(23,23,26,0.10);
+}
+.hero-card:hover { transform: translateY(-3px) scale(1.015); box-shadow: 0 14px 34px rgba(23,23,26,0.18); }
+.hero-card:active { transform: scale(0.97); }
+.hero-brand {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 12px; font-weight: 700; opacity: 0.9;
+  align-self: flex-end;
+}
+.hero-spacer { flex: 1; }
+.hero-tag { font-size: 12px; opacity: 0.85; font-weight: 600; }
+.hero-name { font-size: 22px; font-weight: 800; line-height: 1.15; margin: 3px 0 6px; letter-spacing: -0.3px; }
+.hero-sub { font-size: 12.5px; opacity: 0.88; line-height: 1.45; }
+
+/* 渐变取色自实机 hero 卡 */
+.grad-blue   { background: linear-gradient(160deg, #0169DB 0%, #2E8BE8 55%, #66B0EC 100%); }
+.grad-orange { background: linear-gradient(160deg, #DB5915 0%, #E8762B 50%, #F09A45 100%); }
+.grad-violet { background: linear-gradient(160deg, #4B49B5 0%, #6C67C9 55%, #8F8ADE 100%); }
+.grad-red    { background: linear-gradient(160deg, #C43A20 0%, #E05A2B 50%, #EF7E3F 100%); }
+
+/* 装饰性水印图形（hero 卡右下角淡图标） */
+.hero-card::after {
+  content: "";
+  position: absolute; right: -18px; bottom: -22px;
+  width: 120px; height: 120px;
+  border-radius: 50%;
+  background: rgba(255,255,255,0.10);
+  pointer-events: none;
+}
+
+/* 歌单网格：媒体卡最小 145、间隔 24（源码媒体网格规则） */
+.playlist-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 24px;
+}
+.pl-card { cursor: pointer; }
+.pl-cover {
+  aspect-ratio: 1;
+  border-radius: var(--r-card);
+  margin-bottom: 9px;
+  display: grid; place-items: center;
+  font-size: 34px;
+  color: rgba(255,255,255,0.85);
+  transition: transform var(--press-spring), box-shadow var(--spring-soft);
+  box-shadow: 0 4px 14px rgba(23,23,26,0.10);
+}
+.pl-card:hover .pl-cover { transform: translateY(-3px) scale(1.02); box-shadow: 0 12px 28px rgba(23,23,26,0.16); }
+.pl-name {
+  font-size: 13px; font-weight: 600;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; line-height: 1.35;
+}
+.pl-meta { font-size: 12px; color: var(--text-3); margin-top: 3px; }
+
+/* 曲目行：42pt 封面行（源码 track row 规则） */
+.track-list { display: flex; flex-direction: column; }
+.track-row {
+  display: grid;
+  grid-template-columns: 42px 1fr auto auto;
+  align-items: center; gap: 14px;
+  padding: 7px 10px;
+  border-radius: var(--r-compact);
+  cursor: pointer;
+  transition: background 160ms ease;
+}
+.track-row:hover { background: rgba(0,0,0,0.05); }
+.track-row.playing { background: var(--accent-soft); }
+.track-cover {
+  width: 42px; height: 42px;
+  border-radius: 8px;
+  display: grid; place-items: center;
+  font-size: 16px; color: rgba(255,255,255,0.9);
+  position: relative;
+}
+.track-info { min-width: 0; }
+.track-name { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.track-artist { font-size: 12px; color: var(--text-3); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.track-dur { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.track-src {
+  font-size: 11px; font-weight: 700; padding: 2.5px 9px;
+  border-radius: var(--r-pill);
+  color: #fff;
+}
+
+/* ================= 底部播放器胶囊：700×54 悬浮玻璃（核心识别件） ================= */
+.playerbar {
+  grid-area: playerbar;
+  display: flex; justify-content: center;
+  padding: 0 0 10px;                    /* 源码：底距 10 */
+  position: relative;
+  z-index: 40;
+}
+.player-pill {
+  width: min(700px, calc(100vw - 2 * var(--sidebar-w)));   /* 源码：最大 700 */
+  height: var(--player-h);
+  background: var(--glass-light);
+  backdrop-filter: blur(24px) saturate(1.6);               /* 亮色玻璃：白@62% + 模糊 */
+  -webkit-backdrop-filter: blur(24px) saturate(1.6);
+  border: 0.5px solid var(--glass-border);
+  border-radius: var(--r-pill);
+  box-shadow: var(--glass-shadow);
+  display: grid;
+  grid-template-columns: 148px 1fr auto;    /* 源码：transport 148 */
+  align-items: center;
+  padding: 0 9px;                            /* 源码：内距 9 */
+  gap: 10px;
+}
+.transport { display: flex; align-items: center; gap: 2px; }
+.t-btn {
+  width: 34px; height: 34px;
+  border-radius: 50%;
+  display: grid; place-items: center;
+  cursor: pointer;
+  color: var(--text-1);
+  transition: background 160ms ease, transform var(--press-spring);
+}
+.t-btn:hover { background: rgba(0,0,0,0.07); }
+.t-btn:active { transform: scale(0.86); }                  /* transportPress 弹性 */
+.t-btn svg { width: 17px; height: 17px; }
+.t-btn.play {
+  width: 38px; height: 38px;
+  background: var(--text-1); color: #fff;
+}
+.t-btn.play:hover { background: #000; }
+
+.now-playing { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.np-cover {
+  width: 40px; height: 40px;                 /* 源码：MiniArtworkExpanded 40 */
+  border-radius: 8px;
+  display: grid; place-items: center;
+  font-size: 16px; color: rgba(255,255,255,0.9);
+  flex: none;
+  transition: transform var(--press-spring);
+}
+.np-cover.paused { transform: scale(0.86); }               /* artwork 播放/暂停缩放 */
+.np-meta { min-width: 0; }
+.np-name { font-size: 13px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.np-artist { font-size: 11.5px; color: var(--text-2); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.player-right { display: flex; align-items: center; gap: 4px; }
+.pr-btn {
+  width: 32px; height: 32px; border-radius: 50%;
+  display: grid; place-items: center; cursor: pointer;
+  color: var(--text-2);
+  transition: background 160ms ease, transform var(--press-spring), color 160ms ease;
+}
+.pr-btn:hover { background: rgba(0,0,0,0.07); color: var(--text-1); }
+.pr-btn:active { transform: scale(0.88); }
+.pr-btn svg { width: 16px; height: 16px; }
+.pr-btn.on { color: var(--accent); }
+
+/* ================= 右侧面板：队列 / 歌词，280ms 滑入 ================= */
+.side-panel {
+  position: fixed;
+  top: 8px; right: 8px; bottom: 74px;      /* 给底部播放器留 74px */
+  width: 258px;                             /* 源码：队列面板 258 */
+  background: rgba(251, 251, 252, 0.72);
+  backdrop-filter: blur(24px) saturate(1.6);
+  -webkit-backdrop-filter: blur(24px) saturate(1.6);
+  border-radius: var(--r-large);
+  box-shadow: 0 10px 40px rgba(23,23,26,0.16);
+  border: 0.5px solid rgba(255,255,255,0.7);
+  z-index: 30;
+  transform: translateX(calc(100% + 20px));
+  transition: transform var(--spring-panel), width var(--spring-panel);
+  display: flex; flex-direction: column;
+  overflow: hidden;
+}
+.side-panel.open { transform: translateX(0); }
+.side-panel.lyrics { width: 360px; }       /* 源码：歌词栏 360 */
+.panel-tabs {
+  display: flex; gap: 4px; padding: 10px 12px 6px;
+  border-bottom: 1px solid var(--separator);
+}
+.panel-tab {
+  flex: 1; text-align: center;
+  padding: 6px 0; border-radius: var(--r-compact);
+  font-size: 12.5px; font-weight: 600; color: var(--text-2);
+  cursor: pointer; transition: background 160ms ease, color 160ms ease;
+}
+.panel-tab.active { background: rgba(0,0,0,0.07); color: var(--text-1); }
+.panel-body { flex: 1; overflow-y: auto; padding: 10px 8px 14px; }
+.panel-body::-webkit-scrollbar { width: 7px; }
+.panel-body::-webkit-scrollbar-thumb { background: rgba(0,0,0,0.12); border-radius: 4px; }
+
+.q-section {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 8px 10px 4px;
+  font-size: 12.5px; font-weight: 700;
+}
+.q-clear { font-size: 11.5px; color: var(--accent); cursor: pointer; font-weight: 600; }
+.q-row {
+  display: grid; grid-template-columns: 34px 1fr auto;
+  gap: 10px; align-items: center;
+  padding: 6px 10px; border-radius: var(--r-compact);
+  cursor: pointer; transition: background 160ms ease;
+}
+.q-row:hover { background: rgba(0,0,0,0.05); }
+.q-cover { width: 34px; height: 34px; border-radius: 7px; display: grid; place-items: center; font-size: 13px; color: rgba(255,255,255,0.9); }
+.q-name { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.q-artist { font-size: 11px; color: var(--text-3); margin-top: 1px; }
+.q-more { color: var(--text-3); cursor: pointer; padding: 4px; }
+
+/* 歌词面板 */
+.lyr-line {
+  padding: 9px 12px;
+  font-size: 16px; font-weight: 700;
+  color: var(--text-3);
+  border-radius: var(--r-compact);
+  cursor: pointer;
+  transition: color 240ms ease, transform 240ms ease, background 240ms ease;
+  line-height: 1.4;
+}
+.lyr-line:hover { color: var(--text-2); background: rgba(0,0,0,0.04); }
+.lyr-line.current {
+  color: var(--text-1);
+  font-size: 19px;
+  transform: translateX(2px);
+}
+
+/* ================= 全屏播放器（点播放器胶囊放大键进入） ================= */
+.fullplayer {
+  position: fixed; inset: 0;
+  z-index: 100;
+  display: grid; grid-template-columns: 1fr 1fr;
+  align-items: center;
+  padding: 0 8vw;
+  gap: 6vw;
+  background:
+    radial-gradient(1200px 800px at 20% 15%, rgba(255,120,90,0.28), transparent 60%),
+    radial-gradient(1000px 900px at 85% 80%, rgba(255,48,60,0.20), transparent 55%),
+    linear-gradient(165deg, #FFF4F2 0%, #F6F6F6 45%, #FDEEEA 100%);
+  opacity: 0; pointer-events: none;
+  transition: opacity 360ms cubic-bezier(0.4,0,0.2,1), transform 360ms cubic-bezier(0.4,0,0.2,1);
+  transform: scale(1.04);
+}
+.fullplayer.open { opacity: 1; pointer-events: auto; transform: scale(1); }
+.fp-close {
+  position: absolute; top: 22px; left: 26px;
+  width: 36px; height: 36px; border-radius: 50%;
+  display: grid; place-items: center;
+  cursor: pointer; color: var(--text-2);
+  transition: background 160ms ease;
+}
+.fp-close:hover { background: rgba(0,0,0,0.06); }
+.fp-close svg { width: 18px; height: 18px; }
+.fp-art-wrap { display: flex; flex-direction: column; align-items: center; gap: 22px; }
+.fp-art {
+  width: min(340px, 30vw); aspect-ratio: 1;
+  border-radius: var(--r-large);
+  display: grid; place-items: center;
+  font-size: 64px; color: rgba(255,255,255,0.9);
+  box-shadow: 0 24px 60px rgba(230, 32, 44, 0.28);
+  transform: scale(1);
+  transition: transform 300ms cubic-bezier(0.7, 0, 0.84, 0);  /* 收缩 0.94 阻尼感 */
+}
+.fullplayer.paused .fp-art { transform: scale(0.86); }
+.fp-track { text-align: center; width: 100%; }
+.fp-name { font-size: 21px; font-weight: 800; }
+.fp-artist { font-size: 14px; color: var(--text-2); margin-top: 4px; }
+.fp-progress { width: 100%; margin-top: 16px; }
+.fp-bar { height: 6px; border-radius: 999px; background: rgba(0,0,0,0.10); overflow: hidden; cursor: pointer; }
+.fp-bar-fill { height: 100%; width: 0; background: var(--accent); border-radius: 999px; position: relative; }
+.fp-bar-fill::after {
+  content: ""; position: absolute; right: -7px; top: 50%;
+  width: 14px; height: 14px; border-radius: 50%;
+  background: #fff; border: 3px solid var(--accent);
+  transform: translateY(-50%);
+  box-shadow: 0 2px 8px rgba(255,48,60,0.4);
+}
+.fp-times { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--text-2); margin-top: 7px; font-variant-numeric: tabular-nums; }
+.fp-controls { display: flex; align-items: center; justify-content: center; gap: 26px; margin-top: 20px; }
+.fp-ctl {
+  width: 44px; height: 44px; border-radius: 50%;
+  display: grid; place-items: center; cursor: pointer;
+  color: var(--text-1);
+  transition: background 160ms ease, transform var(--press-spring);
+}
+.fp-ctl:hover { background: rgba(0,0,0,0.06); }
+.fp-ctl:active { transform: scale(0.85); }
+.fp-ctl svg { width: 21px; height: 21px; }
+.fp-ctl.main {
+  width: 62px; height: 62px;
+  background: var(--text-1); color: #fff;
+}
+.fp-ctl.main:hover { background: #000; }
+.fp-ctl.main svg { width: 26px; height: 26px; }
+
+/* 全屏右侧：歌词列（新图歌词阅读列 360 基准放大版） */
+.fp-lyrics { height: 72vh; overflow: hidden; position: relative; }
+.fp-lyr-scroll { transition: transform 500ms cubic-bezier(0.4,0,0.2,1); }
+.fp-lyr-line {
+  padding: 13px 0;
+  font-size: 26px; font-weight: 800;
+  color: rgba(23,23,26,0.22);
+  letter-spacing: -0.3px; line-height: 1.3;
+  cursor: pointer;
+  transition: color 320ms ease, filter 320ms ease;
+  filter: blur(0px);
+}
+.fp-lyr-line:hover { color: rgba(23,23,26,0.4); }
+.fp-lyr-line.current { color: var(--text-1); }
+.fp-lyr-line.far { filter: blur(1.6px); }
+
+/* ================= 交互小件 ================= */
+/* 开关（源码 ToggleAccentLight #34C759） */
+.toggle {
+  width: 44px; height: 26px; border-radius: 999px;
+  background: rgba(120,120,128,0.20);
+  position: relative; cursor: pointer;
+  transition: background 220ms ease;
+  flex: none;
+}
+.toggle::after {
+  content: ""; position: absolute; top: 2px; left: 2px;
+  width: 22px; height: 22px; border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 2px 6px rgba(0,0,0,0.25);
+  transition: left 220ms cubic-bezier(0.34, 1.3, 0.64, 1);
+}
+.toggle.on { background: var(--green); }
+.toggle.on::after { left: 20px; }
+
+/* 液态滑块（音量条）：把手拖动时横向压扁——用 active 状态模拟 */
+.vol-track {
+  width: 92px; height: 6px; border-radius: 999px;
+  background: rgba(120,120,128,0.20);
+  position: relative; cursor: pointer;
+}
+.vol-fill { height: 100%; width: 64%; background: var(--accent); border-radius: 999px; }
+.vol-thumb {
+  position: absolute; top: 50%; left: 64%;
+  width: 13px; height: 17px; border-radius: 999px;
+  background: #fff;
+  border: 0.5px solid rgba(0,0,0,0.1);
+  box-shadow: 0 1px 4px rgba(0,0,0,0.3);
+  transform: translate(-50%, -50%);
+  transition: transform 200ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.vol-track:hover .vol-thumb { transform: translate(-50%, -50%) scale(1.25); }
+.vol-track:active .vol-thumb { transform: translate(-50%, -50%) scale(1.5, 1.05); }  /* 速度挤压模拟 */
+
+/* toast */
+.toast {
+  position: fixed; bottom: 84px; left: 50%;
+  transform: translateX(-50%) translateY(10px);
+  background: var(--text-1); color: #fff;
+  font-size: 12.5px; font-weight: 600;
+  padding: 9px 18px; border-radius: var(--r-pill);
+  opacity: 0; pointer-events: none;
+  transition: opacity 240ms ease, transform 240ms ease;
+  z-index: 200;
+}
+.toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+/* ---------- 出场动效：hero 卡与歌单封面错峰升起 ---------- */
+@keyframes rise {
+  from { opacity: 0; transform: translateY(14px) scale(0.98); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+.hero-card, .pl-card { animation: rise 0.5s var(--spring-soft) both; }
+.hero-row .hero-card:nth-child(1) { animation-delay: 0.02s; }
+.hero-row .hero-card:nth-child(2) { animation-delay: 0.08s; }
+.hero-row .hero-card:nth-child(3) { animation-delay: 0.14s; }
+.hero-row .hero-card:nth-child(4) { animation-delay: 0.20s; }
+.playlist-grid .pl-card:nth-child(1) { animation-delay: 0.10s; }
+.playlist-grid .pl-card:nth-child(2) { animation-delay: 0.16s; }
+.playlist-grid .pl-card:nth-child(3) { animation-delay: 0.22s; }
+.playlist-grid .pl-card:nth-child(4) { animation-delay: 0.28s; }
+.playlist-grid .pl-card:nth-child(5) { animation-delay: 0.34s; }
+.playlist-grid .pl-card:nth-child(n+6) { animation-delay: 0.40s; }
+
+/* ---------- 播放均衡器：播放行封面上的跳动音条 ---------- */
+@keyframes eq {
+  from { height: 5px; }
+  to   { height: 14px; }
+}
+.eq {
+  position: absolute; inset: 0;
+  display: flex; align-items: flex-end; justify-content: center;
+  gap: 2.5px; padding-bottom: 11px;
+  pointer-events: none;
+}
+.eq span {
+  width: 2.5px; height: 8px;
+  border-radius: 2px;
+  background: rgba(255,255,255,0.95);
+  animation: eq 0.8s ease-in-out infinite alternate;
+}
+.eq span:nth-child(1) { animation-delay: 0s; }
+.eq span:nth-child(2) { animation-delay: 0.22s; }
+.eq span:nth-child(3) { animation-delay: 0.44s; }
+.eq span:nth-child(4) { animation-delay: 0.12s; }
+
+/* 全屏播放器 idle：未播放时歌词全部保持灰 */
+.fullplayer.idle .fp-lyr-line { color: rgba(23,23,26,0.22) !important; }
+
+/* ================= 模态系统：设置窗口 / 账户与登录 sheet ================= */
+.modal-backdrop {
+  position: fixed; inset: 0;
+  background: rgba(23, 23, 26, 0.30);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+  z-index: 150;
+  opacity: 0; pointer-events: none;
+  transition: opacity 280ms ease;
+  display: grid; place-items: center;
+}
+.modal-backdrop.open { opacity: 1; pointer-events: auto; }
+
+/* ---------- 设置窗口：650px，顶部图标 tab，分组行（实机结构） ---------- */
+.settings-window {
+  width: 650px; max-height: min(600px, 84vh);
+  background: rgba(251, 251, 252, 0.88);
+  backdrop-filter: blur(30px) saturate(1.6);
+  -webkit-backdrop-filter: blur(30px) saturate(1.6);
+  border-radius: var(--r-large);
+  border: 0.5px solid rgba(255,255,255,0.8);
+  box-shadow: 0 24px 80px rgba(23,23,26,0.28);
+  display: flex; flex-direction: column;
+  overflow: hidden;
+  transform: scale(0.96) translateY(8px);
+  transition: transform var(--spring-panel);
+}
+.modal-backdrop.open .settings-window,
+.modal-backdrop.open .account-sheet { transform: scale(1) translateY(0); }
+
+.set-tabs {
+  display: flex; gap: 2px;
+  padding: 10px 14px 8px;
+  border-bottom: 1px solid var(--separator);
+  flex: none;
+}
+.set-tab {
+  flex: 1;
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  padding: 9px 4px 7px;
+  border-radius: var(--r-compact);
+  font-size: 11.5px; font-weight: 600; color: var(--text-2);
+  cursor: pointer;
+  transition: background 180ms ease, color 180ms ease;
+}
+.set-tab svg { width: 19px; height: 19px; }
+.set-tab:hover { background: rgba(0,0,0,0.05); }
+.set-tab.active { background: rgba(0,0,0,0.08); color: var(--text-1); }
+
+.set-body { flex: 1; overflow-y: auto; padding: 6px 26px 22px; }
+.set-body::-webkit-scrollbar { width: 7px; }
+.set-body::-webkit-scrollbar-thumb { background: rgba(0,0,0,0.12); border-radius: 4px; }
+
+.set-page { display: none; }
+.set-page.active { display: block; }
+
+.set-title { font-size: 24px; font-weight: 800; margin: 14px 0 4px; letter-spacing: -0.3px; }
+.set-subtabs { display: flex; gap: 8px; margin: 12px 0 6px; }
+.set-subtab {
+  padding: 6px 16px;
+  border-radius: var(--r-pill);
+  font-size: 12.5px; font-weight: 600; color: var(--text-2);
+  background: rgba(120,120,128,0.12);
+  cursor: pointer;
+  transition: background 180ms ease, color 180ms ease;
+}
+.set-subtab:hover { background: rgba(120,120,128,0.18); }
+.set-subtab.active { background: var(--accent-deep); color: #fff; }
+
+.set-group {
+  margin-top: 14px;
+  font-size: 11.5px; font-weight: 600; color: var(--text-2);
+  padding: 0 2px 6px;
+}
+.set-card {
+  background: #fff;
+  border-radius: var(--r-card);
+  border: 0.5px solid rgba(0,0,0,0.06);
+  box-shadow: 0 1px 4px rgba(23,23,26,0.05);
+  overflow: hidden;
+}
+.set-row {
+  display: flex; align-items: center; gap: 12px;
+  padding: 11px 16px;
+  border-bottom: 1px solid rgba(0,0,0,0.055);
+  cursor: default;
+}
+.set-row:last-child { border-bottom: none; }
+.set-row.clickable { cursor: pointer; transition: background 150ms ease; }
+.set-row.clickable:hover { background: rgba(0,0,0,0.035); }
+.set-ico {
+  width: 26px; height: 26px; flex: none;
+  display: grid; place-items: center;
+  color: var(--accent);
+}
+.set-ico svg { width: 19px; height: 19px; }
+.set-text { flex: 1; min-width: 0; }
+.set-name { font-size: 13px; font-weight: 600; }
+.set-desc { font-size: 11.5px; color: var(--text-2); margin-top: 2px; line-height: 1.35; }
+.set-value { font-size: 12.5px; color: var(--text-2); flex: none; cursor: pointer; user-select: none; }
+.set-value:hover { color: var(--text-1); }
+.set-value::after { content: " ▾"; font-size: 10px; color: var(--text-3); }
+.set-chevron { color: var(--text-3); flex: none; }
+.set-chevron svg { width: 14px; height: 14px; }
+.set-btn {
+  font-size: 12px; font-weight: 600;
+  padding: 5px 14px; border-radius: var(--r-pill);
+  background: rgba(120,120,128,0.12); color: var(--text-1);
+  cursor: pointer; flex: none;
+  transition: background 160ms ease;
+}
+.set-btn:hover { background: rgba(120,120,128,0.20); }
+.set-btn.danger { color: var(--accent-deep); }
+
+/* ---------- 账户 sheet / 登录面板 ---------- */
+.account-sheet {
+  width: 420px;
+  background: rgba(251, 251, 252, 0.92);
+  backdrop-filter: blur(30px) saturate(1.6);
+  -webkit-backdrop-filter: blur(30px) saturate(1.6);
+  border-radius: var(--r-large);
+  border: 0.5px solid rgba(255,255,255,0.8);
+  box-shadow: 0 24px 80px rgba(23,23,26,0.28);
+  overflow: hidden;
+  transform: scale(0.96) translateY(8px);
+  transition: transform var(--spring-panel);
+}
+.acc-hero {
+  padding: 30px 28px 22px;
+  display: flex; flex-direction: column; align-items: center; gap: 12px;
+  background: linear-gradient(165deg, rgba(255,48,60,0.10), rgba(255,255,255,0) 70%);
+}
+.acc-avatar-big {
+  width: 72px; height: 72px; border-radius: 50%;
+  display: grid; place-items: center;
+  font-size: 28px; font-weight: 800; color: #fff;
+  background: var(--blue);
+  box-shadow: 0 8px 24px rgba(0,122,255,0.30);
+}
+.acc-avatar-big.vip { background: linear-gradient(140deg, #E6A23C, #C43A20); box-shadow: 0 8px 24px rgba(230,32,44,0.3); }
+.acc-name { font-size: 17px; font-weight: 700; }
+.acc-sub { font-size: 12px; color: var(--text-2); margin-top: -6px; }
+.acc-actions { padding: 6px 20px 20px; display: flex; flex-direction: column; gap: 8px; }
+.acc-btn {
+  display: flex; align-items: center; gap: 10px;
+  padding: 12px 16px;
+  border-radius: var(--r-compact);
+  background: #fff;
+  border: 0.5px solid rgba(0,0,0,0.07);
+  font-size: 13px; font-weight: 600;
+  cursor: pointer;
+  transition: background 160ms ease, transform var(--press-spring);
+}
+.acc-btn:hover { background: rgba(0,0,0,0.04); }
+.acc-btn:active { transform: scale(0.98); }
+.acc-btn svg { width: 17px; height: 17px; color: var(--accent); }
+.acc-btn.primary {
+  background: var(--accent-deep); color: #fff; justify-content: center;
+  font-size: 14px;
+}
+.acc-btn.primary svg { color: #fff; }
+.acc-btn.primary:hover { background: #C91B26; }
+.acc-btn.plain { justify-content: center; color: var(--text-2); background: transparent; border: none; }
+.acc-btn.plain:hover { color: var(--text-1); background: rgba(0,0,0,0.04); }
+
+/* 登录表单 */
+.login-form { padding: 8px 28px 26px; }
+.lf-field { margin-bottom: 14px; }
+.lf-label { font-size: 12px; font-weight: 600; color: var(--text-2); margin-bottom: 6px; }
+.lf-input {
+  width: 100%;
+  padding: 11px 14px;
+  border-radius: var(--r-compact);
+  border: 1px solid rgba(0,0,0,0.12);
+  background: #fff;
+  font-size: 14px;
+  font-family: inherit;
+  color: var(--text-1);
+  outline: none;
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+.lf-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(255,48,60,0.15); }
+.lf-row { display: flex; justify-content: space-between; align-items: center; margin: 4px 2px 16px; }
+.lf-check {
+  display: flex; align-items: center; gap: 7px;
+  font-size: 12px; color: var(--text-2);
+  cursor: pointer; user-select: none;
+}
+.lf-check input { accent-color: var(--accent-deep); width: 14px; height: 14px; cursor: pointer; }
+.lf-link { font-size: 12px; color: var(--blue); cursor: pointer; text-decoration: none; }
+.lf-link:hover { text-decoration: underline; }
+.lf-submit {
+  width: 100%;
+  padding: 12px;
+  border: none; border-radius: var(--r-pill);
+  background: var(--accent-deep); color: #fff;
+  font-size: 14.5px; font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 180ms ease, transform var(--press-spring);
+}
+.lf-submit:hover { background: #C91B26; }
+.lf-submit:active { transform: scale(0.98); }
+.lf-submit:disabled { opacity: 0.5; cursor: default; }
+.lf-error {
+  display: none;
+  margin: 0 0 12px;
+  padding: 9px 13px;
+  border-radius: var(--r-compact);
+  background: rgba(255,48,60,0.10);
+  color: var(--accent-deep);
+  font-size: 12px; font-weight: 600;
+}
+.lf-error.show { display: block; }
+.lf-scan {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  margin-top: 14px;
+  font-size: 12.5px; color: var(--text-2);
+  cursor: pointer;
+}
+.lf-scan:hover { color: var(--text-1); }
+.lf-scan svg { width: 15px; height: 15px; }
+
+/* 登录后的设置页账户行 */
+.set-account-in { display: flex; align-items: center; gap: 12px; }
+.set-account-in .avatar { width: 34px; height: 34px; font-size: 14px; }
+
+/* 演示横幅 */
+.demo-note {
+  position: fixed; bottom: 80px; left: 224px; z-index: 10;
+  font-size: 11.5px; line-height: 1.4; color: var(--text-2);
+  background: rgba(255,255,255,0.7);
+  backdrop-filter: blur(10px);
+  padding: 5px 12px; border-radius: var(--r-pill);
+  border: 0.5px solid rgba(255,255,255,0.8);
+}
+
+svg { display: block; }
+</style>
+</head>
+<body>
+
+<div class="demo-note">MeloX 桌面端 · 亮色复现学习版 · 布局尺寸按源码 1:1</div>
+
+<div class="app">
+  <!-- ============ 左侧栏 199px ============ -->
+  <aside class="sidebar">
+    <div class="side-search">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+      搜索
+    </div>
+    <nav class="side-nav">
+      <div class="side-item selected" data-nav="Home">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3l9 8h-3v9h-4v-6h-4v6H6v-9H3z"/></svg>
+        首页
+      </div>
+      <div class="side-item" data-nav="Explore">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.8"/></svg>
+        发现
+      </div>
+      <div class="side-item" data-nav="Podcasts">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 4a3 3 0 0 1 3 3v4a3 3 0 1 1-6 0V7a3 3 0 0 1 3-3z"/><path d="M6 11a6 6 0 0 0 12 0M12 17v4"/></svg>
+        播客
+      </div>
+    </nav>
+
+    <div class="side-section">音乐库</div>
+    <nav class="side-nav">
+      <div class="side-item" data-nav="Liked">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 20s-7-4.6-9.3-9A5.4 5.4 0 0 1 12 6.2 5.4 5.4 0 0 1 21.3 11C19 15.4 12 20 12 20z"/></svg>
+        喜欢的歌曲
+      </div>
+      <div class="side-item" data-nav="Playlists">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h12M4 11h12M4 16h7"/><circle cx="17.5" cy="16.5" r="2.5"/><path d="M20 16.5V8l-3 1"/></svg>
+        收藏歌单
+      </div>
+      <div class="side-item disabled">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3.5" y="5.5" width="17" height="13" rx="2.5"/><path d="M3.5 9.5h17"/></svg>
+        收藏专辑
+      </div>
+      <div class="side-item disabled">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="9" cy="8" r="3.2"/><path d="M4 19c.6-3 2.6-4.6 5-4.6s4.4 1.6 5 4.6"/><circle cx="16.8" cy="9.5" r="2.6"/><path d="M15.5 14.6c2 .3 3.5 1.6 4 4"/></svg>
+        关注歌手
+      </div>
+      <div class="side-item" data-nav="Podcasts">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg>
+        播客
+      </div>
+      <div class="side-item" data-nav="Downloads">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 8v6m0 0l-2.5-2.5M12 14l2.5-2.5"/></svg>
+        下载
+      </div>
+      <div class="side-item" data-nav="Cloud">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M7 18a4 4 0 0 1-.6-7.96A5.5 5.5 0 0 1 17 8.3 4.2 4.2 0 0 1 17.5 18z"/></svg>
+        云盘音乐
+      </div>
+      <div class="side-item" data-nav="Recent">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>
+        最近播放
+      </div>
+    </nav>
+
+    <div class="side-footer">
+      <div class="account-chip" id="accountChip">
+        <div class="avatar">L</div>
+        <span style="font-size:13px;font-weight:600">未登录</span>
+      </div>
+      <div class="side-item" data-nav="Settings" style="padding-top:7px;padding-bottom:7px">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 13.5a7.6 7.6 0 0 0 0-3l2-.6-1-2.5-2 .5a7.6 7.6 0 0 0-2.1-1.2L15.7 4h-2.6l-.6 2.2a7.6 7.6 0 0 0-2.1 1.2l-2-.5-1 2.5 2 .6a7.6 7.6 0 0 0 0 3l-2 .6 1 2.5 2-.5c.6.5 1.3.9 2.1 1.2l.6 2.2h2.6l.6-2.2c.8-.3 1.5-.7 2.1-1.2l2 .5 1-2.5z"/></svg>
+        设置
+      </div>
+    </div>
+  </aside>
+
+  <!-- ============ 内容区 ============ -->
+  <main class="content" id="content">
+    <h1 class="page-title">首页</h1>
+    <div class="page-greet">下午好</div>
+
+    <div class="section-head"><h2>为你精选</h2><span class="section-more">查看全部</span></div>
+    <div class="hero-row">
+      <div class="hero-card grad-blue">
+        <div class="hero-brand">♫ MeloX</div>
+        <div class="hero-spacer"></div>
+        <div class="hero-tag">每日更新</div>
+        <div class="hero-name">每日推荐</div>
+        <div class="hero-sub">为你定制的歌曲</div>
+      </div>
+      <div class="hero-card grad-orange">
+        <div class="hero-brand">♫ MeloX</div>
+        <div class="hero-spacer"></div>
+        <div class="hero-tag">私人雷达</div>
+        <div class="hero-name">心动模式</div>
+        <div class="hero-sub">喜欢的歌和惊喜</div>
+      </div>
+      <div class="hero-card grad-violet">
+        <div class="hero-brand">♫ MeloX</div>
+        <div class="hero-spacer"></div>
+        <div class="hero-tag">探索模式</div>
+        <div class="hero-name">私人漫游</div>
+        <div class="hero-sub">游向好听的新音乐</div>
+      </div>
+      <div class="hero-card grad-red">
+        <div class="hero-brand">♫ MeloX</div>
+        <div class="hero-spacer"></div>
+        <div class="hero-tag">全网热门</div>
+        <div class="hero-name">热歌榜</div>
+        <div class="hero-sub">大家都在听的歌</div>
+      </div>
+    </div>
+
+    <div class="section-head"><h2>推荐歌单</h2><span class="section-more">下拉刷新</span></div>
+    <div class="playlist-grid" id="playlistGrid"></div>
+
+    <div class="section-head"><h2>最近播放</h2><span class="section-more">历史记录</span></div>
+    <div class="track-list" id="trackList"></div>
+    <div style="height:24px"></div>
+  </main>
+
+  <!-- ============ 底部播放器胶囊 700×54 ============ -->
+  <div class="playerbar">
+    <div class="player-pill">
+      <div class="transport">
+        <div class="t-btn" title="随机播放">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>
+        </div>
+        <div class="t-btn" id="btnPrev" title="上一首">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h2.5v14H6zM20 5v14l-10.5-7z"/></svg>
+        </div>
+        <div class="t-btn play" id="btnPlay" title="播放/暂停">
+          <svg id="iconPlay" viewBox="0 0 24 24" fill="currentColor" style="display:none"><path d="M8 5v14l11-7z"/></svg>
+          <svg id="iconPause" viewBox="0 0 24 24" fill="currentColor"><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/></svg>
+        </div>
+        <div class="t-btn" id="btnNext" title="下一首">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 5H18v14h-2.5zM4 5v14l10.5-7z"/></svg>
+        </div>
+        <div class="t-btn" title="循环模式">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+        </div>
+      </div>
+      <div class="now-playing" id="nowPlaying">
+        <div class="np-cover grad-blue" id="npCover">♫</div>
+        <div class="np-meta">
+          <div class="np-name" id="npName">未在播放</div>
+          <div class="np-artist" id="npArtist">从下面的列表选一首歌</div>
+        </div>
+      </div>
+      <div class="player-right">
+        <div class="pr-btn" id="btnLyrics" title="歌词面板">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 5h16M4 10h16M4 15h10"/></svg>
+        </div>
+        <div class="pr-btn" id="btnQueue" title="播放队列">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h9"/><path d="M18 14v6m0-6l-2.2 1.4M18 14l2.2 1.4" stroke-width="1.6"/></svg>
+        </div>
+        <div class="vol-track" id="volTrack" title="音量">
+          <div class="vol-fill" id="volFill"></div>
+          <div class="vol-thumb" id="volThumb"></div>
+        </div>
+        <div class="pr-btn" id="btnExpand" title="全屏播放器">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 14l4 4M6 14v4h4M18 10l-4-4M18 10V6h-4"/></svg>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 右侧面板：队列 / 歌词 ============ -->
+<aside class="side-panel" id="sidePanel">
+  <div class="panel-tabs">
+    <div class="panel-tab" data-tab="queue">播放队列</div>
+    <div class="panel-tab" data-tab="lyrics">歌词</div>
+  </div>
+  <div class="panel-body" id="panelQueue">
+    <div class="q-section"><span>历史</span><span class="q-clear">清除</span></div>
+    <div id="qHistory"></div>
+    <div class="q-section"><span>接下来播放</span><span class="q-clear">清除</span></div>
+    <div id="qUpnext"></div>
+  </div>
+  <div class="panel-body" id="panelLyrics" style="display:none"></div>
+</aside>
+
+<!-- ============ 全屏播放器 ============ -->
+<div class="fullplayer paused" id="fullplayer">
+  <div class="fp-close" id="fpClose">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+  </div>
+  <div class="fp-art-wrap">
+    <div class="fp-art grad-blue" id="fpArt">♫</div>
+    <div class="fp-track">
+      <div class="fp-name" id="fpName">未在播放</div>
+      <div class="fp-artist" id="fpArtist">—</div>
+      <div class="fp-progress">
+        <div class="fp-bar" id="fpBar"><div class="fp-bar-fill" id="fpFill"></div></div>
+        <div class="fp-times"><span id="fpCur">0:00</span><span id="fpTotal">-0:00</span></div>
+      </div>
+      <div class="fp-controls">
+        <div class="fp-ctl" title="随机">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>
+        </div>
+        <div class="fp-ctl" id="fpPrev">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h2.5v14H6zM20 5v14l-10.5-7z"/></svg>
+        </div>
+        <div class="fp-ctl main" id="fpPlay">
+          <svg id="fpIconPlay" viewBox="0 0 24 24" fill="currentColor" style="display:none"><path d="M8 5v14l11-7z"/></svg>
+          <svg id="fpIconPause" viewBox="0 0 24 24" fill="currentColor"><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/></svg>
+        </div>
+        <div class="fp-ctl" id="fpNext">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 5H18v14h-2.5zM4 5v14l10.5-7z"/></svg>
+        </div>
+        <div class="fp-ctl" title="循环">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="fp-lyrics"><div class="fp-lyr-scroll" id="fpLyrScroll"></div></div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<!-- ============ 设置窗口（模态） ============ -->
+<div class="modal-backdrop" id="settingsModal">
+  <div class="settings-window">
+    <div class="set-tabs" id="setTabs">
+      <div class="set-tab active" data-page="general">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 13.5a7.6 7.6 0 0 0 0-3l2-.6-1-2.5-2 .5a7.6 7.6 0 0 0-2.1-1.2L15.7 4h-2.6l-.6 2.2a7.6 7.6 0 0 0-2.1 1.2l-2-.5-1 2.5 2 .6a7.6 7.6 0 0 0 0 3l-2 .6 1 2.5 2-.5c.6.5 1.3.9 2.1 1.2l.6 2.2h2.6l.6-2.2c.8-.3 1.5-.7 2.1-1.2l2 .5 1-2.5z"/></svg>
+        通用
+      </div>
+      <div class="set-tab" data-page="features">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+        功能
+      </div>
+      <div class="set-tab" data-page="playback">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>
+        播放
+      </div>
+      <div class="set-tab" data-page="storage">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3.5" y="5.5" width="17" height="13" rx="2.5"/><path d="M3.5 9.5h17"/></svg>
+        存储
+      </div>
+      <div class="set-tab" data-page="about">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5m0-8.5v.5"/></svg>
+        关于
+      </div>
+    </div>
+
+    <div class="set-body">
+      <!-- 通用 -->
+      <div class="set-page active" data-pagebody="general">
+        <div class="set-title">通用</div>
+        <div class="set-subtabs">
+          <div class="set-subtab active">通用</div>
+          <div class="set-subtab">外观</div>
+          <div class="set-subtab">内容</div>
+        </div>
+
+        <div class="set-group">账户</div>
+        <div class="set-card">
+          <div class="set-row clickable" id="setAccountRow">
+            <div class="set-ico">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="3.6"/><path d="M5 19.5c.8-3.6 3.4-5.5 7-5.5s6.2 1.9 7 5.5"/></svg>
+            </div>
+            <div class="set-text set-account-in" id="setAccountText">
+              <div class="avatar">L</div>
+              <div>
+                <div class="set-name" id="setAccountName">登录网易云音乐</div>
+                <div class="set-desc" id="setAccountDesc">同步歌单、收藏与每日推荐</div>
+              </div>
+            </div>
+            <div class="set-chevron"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg></div>
+          </div>
+          <div class="set-row clickable" id="setServicesRow">
+            <div class="set-ico">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>
+            </div>
+            <div class="set-text">
+              <div class="set-name">音乐服务</div>
+              <div class="set-desc">切换音源、登录与聚合搜索</div>
+            </div>
+            <div class="set-chevron"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg></div>
+          </div>
+        </div>
+
+        <div class="set-group">桌面</div>
+        <div class="set-card">
+          <div class="set-row">
+            <div class="set-text">
+              <div class="set-name">桌面布局</div>
+              <div class="set-desc">使用桌面侧栏与底部播放器</div>
+            </div>
+            <div class="toggle on" data-toggle></div>
+          </div>
+          <div class="set-row">
+            <div class="set-text">
+              <div class="set-name">主题</div>
+              <div class="set-desc">浅色 / 深色跟随系统</div>
+            </div>
+            <span class="set-value" data-cycle="浅色,深色,跟随系统">浅色</span>
+          </div>
+          <div class="set-row">
+            <div class="set-text">
+              <div class="set-name">默认启动页</div>
+            </div>
+            <span class="set-value" data-cycle="首页,发现,音乐库">首页</span>
+          </div>
+        </div>
+
+        <div class="set-group">窗口行为</div>
+        <div class="set-card">
+          <div class="set-row">
+            <div class="set-text">
+              <div class="set-name">关闭窗口时隐藏到托盘</div>
+              <div class="set-desc">关闭按钮最小化到系统托盘而不是退出</div>
+            </div>
+            <div class="toggle" data-toggle></div>
+          </div>
+          <div class="set-row">
+            <div class="set-text">
+              <div class="set-name">减少动态效果</div>
+              <div class="set-desc">关闭大部分过渡动画（reduceMotion）</div>
+            </div>
+            <div class="toggle" data-toggle></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 功能 -->
+      <div class="set-page" data-pagebody="features">
+        <div class="set-title">功能</div>
+        <div class="set-group">播放增强</div>
+        <div class="set-card">
+          <div class="set-row">
+            <div class="set-text">
+              <div class="set-name">AutoMix 自动衔接</div>
+              <div class="set-desc">歌曲间无缝过渡与自动补歌</div>
+            </div>
+            <div class="toggle on" data-toggle></div>
+          </div>
+          <div class="set-row">
+            <div class="set-text">
+              <div class="set-name">音质选择</div>
+            </div>
+            <span class="set-value" data-cycle="标准,较高,极高,无损">极高</span>
+          </div>
+          <div class="set-row">
+            <div class="set-text">
+              <div class="set-name">歌词词级动画</div>
+              <div class="set-desc">逐字点亮（需要 TTML 歌词）</div>
+            </div>
+            <div class="toggle on" data-toggle></div>
+          </div>
+        </div>
+        <div class="set-group">工具</div>
+        <div class="set-card">
+          <div class="set-row clickable" id="setRecognizeRow">
+            <div class="set-ico">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg>
+            </div>
+            <div class="set-text">
+              <div class="set-name">听歌识曲</div>
+              <div class="set-desc">识别环境中的音乐</div>
+            </div>
+            <div class="set-chevron"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg></div>
+          </div>
+          <div class="set-row clickable" id="setTogetherRow">
+            <div class="set-ico">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="8" cy="9" r="3"/><circle cx="16.5" cy="10.5" r="2.4"/><path d="M3.5 19c.6-2.8 2.3-4.3 4.5-4.3s3.9 1.5 4.5 4.3M13.8 14.9c1.7.3 3 1.4 3.5 3.6"/></svg>
+            </div>
+            <div class="set-text">
+              <div class="set-name">一起听</div>
+              <div class="set-desc">与好友实时同步听歌</div>
+            </div>
+            <div class="set-chevron"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 播放 -->
+      <div class="set-page" data-pagebody="playback">
+        <div class="set-title">播放</div>
+        <div class="set-group">行为</div>
+        <div class="set-card">
+          <div class="set-row">
+            <div class="set-text">
+              <div class="set-name">启动时恢复上次播放</div>
+            </div>
+            <div class="toggle on" data-toggle></div>
+          </div>
+          <div class="set-row">
+            <div class="set-text">
+              <div class="set-name">淡入淡出</div>
+              <div class="set-desc">切歌时平滑过渡音量</div>
+            </div>
+            <div class="toggle on" data-toggle></div>
+          </div>
+          <div class="set-row">
+            <div class="set-text">
+              <div class="set-name">音量步进</div>
+            </div>
+            <span class="set-value" data-cycle="2%,5%,10%">5%</span>
+          </div>
+        </div>
+        <div class="set-group">歌词</div>
+        <div class="set-card">
+          <div class="set-row">
+            <div class="set-text">
+              <div class="set-name">歌词样式</div>
+            </div>
+            <span class="set-value" data-cycle="经典,PV,沉浸">经典</span>
+          </div>
+          <div class="set-row">
+            <div class="set-text">
+              <div class="set-name">歌词字号</div>
+            </div>
+            <span class="set-value" data-cycle="小,中,大">中</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 存储 -->
+      <div class="set-page" data-pagebody="storage">
+        <div class="set-title">存储</div>
+        <div class="set-group">缓存</div>
+        <div class="set-card">
+          <div class="set-row">
+            <div class="set-text">
+              <div class="set-name">封面与歌词缓存</div>
+              <div class="set-desc">当前占用 128.6 MB</div>
+            </div>
+            <button class="set-btn">清理</button>
+          </div>
+          <div class="set-row">
+            <div class="set-text">
+              <div class="set-name">播放缓存上限</div>
+            </div>
+            <span class="set-value" data-cycle="512 MB,1 GB,2 GB,4 GB">1 GB</span>
+          </div>
+        </div>
+        <div class="set-group">下载目录</div>
+        <div class="set-card">
+          <div class="set-row clickable">
+            <div class="set-text">
+              <div class="set-name" style="font-weight:500;color:var(--text-2)">~/Music/MeloX</div>
+            </div>
+            <button class="set-btn">更改</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 关于 -->
+      <div class="set-page" data-pagebody="about">
+        <div class="set-title">关于</div>
+        <div class="set-card" style="margin-top:14px">
+          <div class="set-row">
+            <div class="set-text">
+              <div class="set-name">MeloX Windows · 亮色复现学习版</div>
+              <div class="set-desc">版本 0.7.5 (demo) · 基于 Kotlin + Compose Multiplatform 的桌面移植版的 UI 复刻</div>
+            </div>
+          </div>
+          <div class="set-row clickable">
+            <div class="set-text"><div class="set-name">检查更新</div></div>
+            <button class="set-btn">检查</button>
+          </div>
+          <div class="set-row clickable">
+            <div class="set-text"><div class="set-name">开源许可</div></div>
+            <div class="set-chevron"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg></div>
+          </div>
+          <div class="set-row clickable">
+            <div class="set-text"><div class="set-name">隐私协议</div></div>
+            <div class="set-chevron"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 账户 sheet / 登录面板（模态） ============ -->
+<div class="modal-backdrop" id="accountModal">
+  <!-- 未登录态 -->
+  <div class="account-sheet" id="accountLoggedOut">
+    <div class="acc-hero">
+      <div class="acc-avatar-big" id="accAvatar">M</div>
+      <div class="acc-name">欢迎使用 MeloX</div>
+      <div class="acc-sub">登录后同步歌单、收藏与每日推荐</div>
+    </div>
+    <div class="acc-actions">
+      <div class="acc-btn primary" id="btnGoLogin">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"/></svg>
+        登录网易云音乐
+      </div>
+      <div class="acc-btn" id="btnOtherAccounts">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>
+        管理其他音乐服务账号
+      </div>
+      <div class="acc-btn" id="btnOffline">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 8v6m0 0l-2.5-2.5M12 14l2.5-2.5"/></svg>
+        离线模式（不登录也能听本地音乐）
+      </div>
+      <div class="acc-btn plain" id="btnCloseAccount">稍后再说</div>
+    </div>
+  </div>
+
+  <!-- 登录表单态 -->
+  <div class="account-sheet" id="accountLogin" style="display:none">
+    <div class="acc-hero" style="padding-bottom:14px">
+      <div class="acc-avatar-big" style="width:56px;height:56px;font-size:22px;background:var(--accent-deep);box-shadow:0 8px 24px rgba(230,32,44,0.30)">♫</div>
+      <div class="acc-name" style="font-size:15px">登录网易云音乐</div>
+    </div>
+    <form class="login-form" id="loginForm" autocomplete="off">
+      <div class="lf-error" id="lfError"></div>
+      <div class="lf-field">
+        <div class="lf-label">手机号 / 邮箱</div>
+        <input class="lf-input" id="lfUser" type="text" placeholder="输入手机号或网易邮箱" />
+      </div>
+      <div class="lf-field">
+        <div class="lf-label">密码</div>
+        <input class="lf-input" id="lfPass" type="password" placeholder="输入密码" />
+      </div>
+      <div class="lf-row">
+        <label class="lf-check"><input type="checkbox" checked /> 记住我</label>
+        <span class="lf-link">忘记密码？</span>
+      </div>
+      <button class="lf-submit" id="lfSubmit" type="submit">登 录</button>
+      <div class="lf-scan" id="lfScan">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3.5" y="3.5" width="17" height="17" rx="2.5"/><path d="M3.5 9h17M9 3.5v17"/></svg>
+        扫码登录更方便
+      </div>
+    </form>
+  </div>
+
+  <!-- 已登录态 -->
+  <div class="account-sheet" id="accountLoggedIn" style="display:none">
+    <div class="acc-hero">
+      <div class="acc-avatar-big vip" id="accAvatarIn">音</div>
+      <div class="acc-name" id="accNameIn">网易云音乐用户</div>
+      <div class="acc-sub" id="accSubIn">Lv.8 · 已登录</div>
+    </div>
+    <div class="acc-actions">
+      <div class="acc-btn" id="btnMyProfile">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="3.6"/><path d="M5 19.5c.8-3.6 3.4-5.5 7-5.5s6.2 1.9 7 5.5"/></svg>
+        我的主页
+      </div>
+      <div class="acc-btn" id="btnMyMessages">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M4 5h16v11H9l-5 4z"/></svg>
+        私信与通知
+      </div>
+      <div class="acc-btn" id="btnMyCloud">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M7 18a4 4 0 0 1-.6-7.96A5.5 5.5 0 0 1 17 8.3 4.2 4.2 0 0 1 17.5 18z"/></svg>
+        云盘音乐
+      </div>
+      <div class="acc-btn" id="btnLogout">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>
+        退出登录
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ============ 演示数据 ============ */
+const GRADS = ['grad-blue','grad-orange','grad-violet','grad-red'];
+const PALETTE = ['#0169DB','#DB5915','#4B49B5','#C43A20','#2CA252','#7A4BB5'];
+const EMOJI = ['🎧','🎸','🎹','🥁','🎤','🎺','🎻','🪕'];
+
+const playlists = [
+  { name: '那人那景都将在遗忘中重新拾起', plays: '3972.9万', g: 0 },
+  { name: '【节奏控】一听就上瘾的惊艳旋律', plays: '2864.1万', g: 1 },
+  { name: '开口沉醉·慵懒迷幻的欧美女声', plays: '5120.6万', g: 2 },
+  { name: '不得了！这些英文歌的热评信...', plays: '1988.3万', g: 3 },
+  { name: '深夜写作陪伴：专注白噪音钢琴', plays: '960.2万', g: 4 },
+  { name: '华语经典：那些年的青春BGM', plays: '7421.0万', g: 5 },
+  { name: '咖啡厅爵士·慵懒午后时光', plays: '1350.8万', g: 1 },
+  { name: '跑步冲刺：燃到爆的电子节拍', plays: '4533.5万', g: 3 },
+];
+
+const tracks = [
+  { name: '布拉格广场', artist: '蔡依林 / 周杰伦', dur: '3:46', src: '网易云', g: 0 },
+  { name: '屋顶', artist: '周杰伦 / 温岚 / 吴宗宪', dur: '4:12', src: 'QQ音乐', g: 1 },
+  { name: '想你就写信 (Live)', artist: '周杰伦 / 李硕 / 张鑫', dur: '5:01', src: 'B站', g: 2 },
+  { name: '默 (Live)', artist: '李荣浩 / 周杰伦', dur: '4:29', src: '酷狗', g: 3 },
+  { name: '刀马旦', artist: '李玟 / 周杰伦', dur: '3:58', src: '网易云', g: 4 },
+  { name: '稻香', artist: '周杰伦', dur: '3:43', src: '网易云', g: 5 },
+  { name: '晴天', artist: '周杰伦', dur: '4:29', src: 'QQ音乐', g: 0 },
+];
+
+const lyrics = [
+  '故事的小黄花 从出生那年就飘着',
+  '童年的荡秋千 随记忆一直晃到现在',
+  'Re So So Si Do Si La',
+  'So La Si Si Si Si La Si La So',
+  '刮风这天 我试过握着你手',
+  '但偏偏 雨渐渐 大到我看你不见',
+  '还要多久 我才能在你身边',
+  '等到放晴的那天 也许我会比较好一点',
+  '从前从前有个人爱你很久',
+  '但偏偏 风渐渐 把距离吹得好远',
+];
+
+const srcColors = { '网易云':'#FF2442', 'QQ音乐':'#12B7F5', 'B站':'#FB7299', '酷狗':'#2CA2F9' };
+
+/* ============ 渲染 ============ */
+const $ = (id) => document.getElementById(id);
+
+function renderPlaylists() {
+  $('playlistGrid').innerHTML = playlists.map((p, i) => `
+    <div class="pl-card" data-name="${p.name}">
+      <div class="pl-cover" style="background:linear-gradient(150deg, ${PALETTE[p.g]}, ${PALETTE[(p.g+2)%6]})">${EMOJI[i % EMOJI.length]}</div>
+      <div class="pl-name">${p.name}</div>
+      <div class="pl-meta">${p.plays} 次播放</div>
+    </div>`).join('');
+}
+
+function renderTracks() {
+  $('trackList').innerHTML = tracks.map((t, i) => `
+    <div class="track-row" data-idx="${i}">
+      <div class="track-cover" style="background:linear-gradient(150deg, ${PALETTE[t.g]}, ${PALETTE[(t.g+3)%6]})">${EMOJI[i % EMOJI.length]}<span class="eq" style="display:none"><span></span><span></span><span></span><span></span></span></div>
+      <div class="track-info">
+        <div class="track-name">${t.name}</div>
+        <div class="track-artist">${t.artist}</div>
+      </div>
+      <span class="track-src" style="background:${srcColors[t.src]}">${t.src}</span>
+      <span class="track-dur">${t.dur}</span>
+    </div>`).join('');
+}
+
+function renderQueue() {
+  const row = (t, i) => `
+    <div class="q-row">
+      <div class="q-cover" style="background:linear-gradient(150deg, ${PALETTE[t.g]}, ${PALETTE[(t.g+2)%6]})">${EMOJI[i % EMOJI.length]}</div>
+      <div><div class="q-name">${t.name}</div><div class="q-artist">${t.artist}</div></div>
+      <div class="q-more">⋯</div>
+    </div>`;
+  $('qHistory').innerHTML = tracks.slice(0, 2).map(row).join('');
+  $('qUpnext').innerHTML = tracks.slice(2).map(row).join('');
+}
+
+function renderLyrics() {
+  $('panelLyrics').innerHTML = lyrics.map((l, i) =>
+    `<div class="lyr-line" data-lyr="${i}">${l}</div>`).join('');
+  $('fpLyrScroll').innerHTML = lyrics.map((l, i) =>
+    `<div class="fp-lyr-line" data-fplyr="${i}">${l}</div>`).join('');
+}
+
+renderPlaylists(); renderTracks(); renderQueue(); renderLyrics();
+
+/* ============ 播放状态机 ============ */
+const state = { playing: false, idx: -1, lyr: 0, vol: 64, timer: null, pos: 0, everPlayed: false };
+
+function toast(msg) {
+  const t = $('toast');
+  t.textContent = msg; t.classList.add('show');
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 1800);
+}
+
+function setPlayIcon() {
+  $('iconPlay').style.display = state.playing ? 'none' : 'block';
+  $('iconPause').style.display = state.playing ? 'block' : 'none';
+  $('fpIconPlay').style.display = state.playing ? 'none' : 'block';
+  $('fpIconPause').style.display = state.playing ? 'block' : 'none';
+  $('fullplayer').classList.toggle('paused', !state.playing);
+  $('npCover').classList.toggle('paused', !state.playing);
+}
+
+function playTrack(i) {
+  state.idx = i; state.playing = true; state.pos = 0; state.everPlayed = true;
+  const t = tracks[i], g = GRADS[t.g % 4];
+  for (const el of [$('npCover'), $('fpArt')]) { el.className = el.className.replace(/grad-\w+/, g); }
+  $('npName').textContent = t.name; $('npArtist').textContent = t.artist;
+  $('fpName').textContent = t.name; $('fpArtist').textContent = t.artist;
+  $('fpTotal').textContent = '-' + t.dur;
+  document.querySelectorAll('.track-row').forEach((r, k) => r.classList.toggle('playing', k === i));
+  document.querySelectorAll('.track-row .eq').forEach((eq, k) => eq.style.display = k === i && state.playing ? 'flex' : 'none');
+  $('fullplayer').classList.remove('idle');
+  setPlayIcon();
+  toast('▶ 播放：' + t.name);
+  startProgress(t.dur);
+  syncLyrics();
+}
+
+function startProgress(dur) {
+  clearInterval(state.timer);
+  const [m, s] = dur.split(':').map(Number);
+  const total = m * 60 + s;
+  state.timer = setInterval(() => {
+    if (!state.playing) return;
+    state.pos = (state.pos + 0.25) % total;
+    const pct = (state.pos / total * 100).toFixed(1) + '%';
+    $('fpFill').style.width = pct;
+    $('fpCur').textContent = `${Math.floor(state.pos/60)}:${String(Math.floor(state.pos%60)).padStart(2,'0')}`;
+  }, 250);
+}
+
+function togglePlay() {
+  if (state.idx < 0) { playTrack(0); return; }
+  state.playing = !state.playing;
+  document.querySelectorAll('.track-row .eq').forEach((eq, k) => eq.style.display = k === state.idx && state.playing ? 'flex' : 'none');
+  setPlayIcon();
+  toast(state.playing ? '▶ 继续播放' : '⏸ 已暂停');
+}
+
+function nextTrack(step) {
+  const i = (state.idx + step + tracks.length) % tracks.length;
+  playTrack(i);
+}
+
+function syncLyrics() {
+  if (!state.everPlayed) return;
+  if (state.lyr >= lyrics.length) state.lyr = 0;
+  document.querySelectorAll('.lyr-line').forEach((l, k) => l.classList.toggle('current', k === state.lyr));
+  document.querySelectorAll('.fp-lyr-line').forEach((l, k) => {
+    l.classList.toggle('current', k === state.lyr);
+    l.classList.toggle('far', Math.abs(k - state.lyr) > 3);
+  });
+  const fp = $('fpLyrScroll');
+  const lines = fp.children;
+  if (lines[state.lyr]) {
+    const offset = lines[state.lyr].offsetTop - fp.parentElement.clientHeight / 2 + lines[state.lyr].clientHeight / 2;
+    fp.style.transform = `translateY(${-Math.max(0, offset)}px)`;
+  }
+}
+
+/* 歌词自动推进（未播放过则短路） */
+setInterval(() => {
+  if (!state.playing || !state.everPlayed) return;
+  state.lyr = (state.lyr + 1) % lyrics.length;
+  syncLyrics();
+}, 3200);
+
+/* ============ 事件绑定 ============ */
+$('btnPlay').onclick = togglePlay;
+$('fpPlay').onclick = togglePlay;
+$('btnNext').onclick = () => nextTrack(1);
+$('btnPrev').onclick = () => nextTrack(-1);
+$('fpNext').onclick = () => nextTrack(1);
+$('fpPrev').onclick = () => nextTrack(-1);
+
+$('trackList').addEventListener('click', (e) => {
+  const row = e.target.closest('.track-row');
+  if (row) playTrack(+row.dataset.idx);
+});
+$('playlistGrid').addEventListener('click', (e) => {
+  const card = e.target.closest('.pl-card');
+  if (card) toast('打开歌单：' + card.dataset.name);
+});
+document.querySelectorAll('.hero-card').forEach(c => {
+  c.onclick = () => toast('打开：' + c.querySelector('.hero-name').textContent);
+});
+
+/* 侧栏导航高亮 */
+document.querySelectorAll('.side-item[data-nav]').forEach(item => {
+  item.onclick = () => {
+    if (item.classList.contains('disabled')) return;
+    document.querySelectorAll('.side-item').forEach(x => x.classList.remove('selected'));
+    item.classList.add('selected');
+    toast('切换到：' + item.textContent.trim());
+  };
+});
+
+/* 右侧面板开关：280ms 弹簧滑入 */
+const panel = $('sidePanel');
+let panelTab = 'queue';
+function setPanel(open, tab) {
+  if (tab) panelTab = tab;
+  panel.classList.toggle('open', open);
+  panel.classList.toggle('lyrics', panelTab === 'lyrics');
+  $('panelQueue').style.display = panelTab === 'queue' ? 'block' : 'none';
+  $('panelLyrics').style.display = panelTab === 'lyrics' ? 'block' : 'none';
+  document.querySelectorAll('.panel-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === panelTab));
+  $('btnQueue').classList.toggle('on', open && panelTab === 'queue');
+  $('btnLyrics').classList.toggle('on', open && panelTab === 'lyrics');
+  syncLyrics();
+}
+$('btnQueue').onclick = () => setPanel(!(panel.classList.contains('open') && panelTab === 'queue'), 'queue');
+$('btnLyrics').onclick = () => setPanel(!(panel.classList.contains('open') && panelTab === 'lyrics'), 'lyrics');
+document.querySelectorAll('.panel-tab').forEach(t => { t.onclick = () => setPanel(true, t.dataset.tab); });
+
+/* 全屏播放器 */
+$('fullplayer').classList.add('idle');
+$('btnExpand').onclick = () => { $('fullplayer').classList.add('open'); syncLyrics(); };
+$('fpClose').onclick = () => $('fullplayer').classList.remove('open');
+document.addEventListener('keydown', e => { if (e.key === 'Escape') $('fullplayer').classList.remove('open'); });
+
+/* 音量滑块（点击 + 拖动） */
+function setVol(clientX) {
+  const rect = $('volTrack').getBoundingClientRect();
+  const v = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  state.vol = Math.round(v * 100);
+  $('volFill').style.width = state.vol + '%';
+  $('volThumb').style.left = state.vol + '%';
+}
+$('volTrack').addEventListener('pointerdown', e => {
+  setVol(e.clientX);
+  const move = ev => setVol(ev.clientX);
+  const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', up);
+});
+
+/* 进度条点击跳转 */
+$('fpBar').addEventListener('click', e => {
+  const rect = e.currentTarget.getBoundingClientRect();
+  const pct = (e.clientX - rect.left) / rect.width;
+  $('fpFill').style.width = (pct * 100).toFixed(1) + '%';
+});
+
+/* 歌词行点击跳转 */
+document.querySelectorAll('.lyr-line, .fp-lyr-line').forEach(l => {
+  l.onclick = () => { state.lyr = +(l.dataset.lyr ?? l.dataset.fplyr); syncLyrics(); };
+});
+
+/* 初始状态 */
+setPlayIcon();
+setVolInner();
+function setVolInner() { $('volFill').style.width = state.vol + '%'; $('volThumb').style.left = state.vol + '%'; }
+
+/* ============ 登录状态（全局） ============ */
+const auth = { loggedIn: false, name: '网易云音乐用户' };
+
+/* ============ 模态系统 ============ */
+function openModal(id) { $(id).classList.add('open'); }
+function closeModal(id) { $(id).classList.remove('open'); }
+
+/* 点击背景关闭；Esc 关闭最上层的 */
+document.querySelectorAll('.modal-backdrop').forEach(m => {
+  m.addEventListener('click', e => { if (e.target === m) m.classList.remove('open'); });
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    const open = [...document.querySelectorAll('.modal-backdrop.open')].pop();
+    if (open) { open.classList.remove('open'); return; }
+    $('fullplayer').classList.remove('open');
+  }
+});
+
+/* ---------- 设置窗口 ---------- */
+$('setAccountRow').addEventListener('click', () => {
+  openSettings(false);
+  showAccountState();
+  openModal('accountModal');
+});
+$('setServicesRow').addEventListener('click', () => toast('音乐服务管理（demo）：网易云 / QQ音乐 / 酷狗 / B站'));
+$('setRecognizeRow').addEventListener('click', () => toast('听歌识曲窗口（demo）'));
+$('setTogetherRow').addEventListener('click', () => toast('一起听窗口（demo）'));
+
+function openSettings() {
+  openModal('settingsModal');
+}
+/* 侧栏「设置」项 */
+document.querySelectorAll('.side-item[data-nav="Settings"]').forEach(item => {
+  item.addEventListener('click', e => {
+    e.stopImmediatePropagation();       // 不触发导航高亮切换
+    openSettings();
+  }, true);
+});
+$('accountChip').addEventListener('click', () => { showAccountState(); openModal('accountModal'); });
+
+/* 设置 tab 切换 */
+document.querySelectorAll('#setTabs .set-tab').forEach(tab => {
+  tab.addEventListener('click', () => {
+    document.querySelectorAll('#setTabs .set-tab').forEach(t => t.classList.remove('active'));
+    tab.classList.add('active');
+    document.querySelectorAll('.set-page').forEach(p => p.classList.toggle('active', p.dataset.pagebody === tab.dataset.page));
+  });
+});
+/* 设置子 tab（仅样式演示） */
+document.querySelectorAll('.set-subtab').forEach(t => {
+  t.addEventListener('click', () => {
+    [...t.parentElement.children].forEach(x => x.classList.remove('active'));
+    t.classList.add('active');
+  });
+});
+/* 开关 */
+document.querySelectorAll('[data-toggle]').forEach(tg => {
+  tg.addEventListener('click', () => {
+    tg.classList.toggle('on');
+    const row = tg.closest('.set-row');
+    const name = row?.querySelector('.set-name')?.textContent ?? '';
+    toast((tg.classList.contains('on') ? '已开启：' : '已关闭：') + name);
+  });
+});
+/* 循环选择器 */
+document.querySelectorAll('[data-cycle]').forEach(v => {
+  v.addEventListener('click', () => {
+    const opts = v.dataset.cycle.split(',');
+    const i = (opts.indexOf(v.textContent.trim()) + 1) % opts.length;
+    v.textContent = opts[i];
+    toast(v.textContent);
+  });
+});
+/* 设置里的普通按钮 */
+document.querySelectorAll('.set-btn').forEach(b => {
+  b.addEventListener('click', () => toast(b.textContent.trim() + '（demo）'));
+});
+
+/* ---------- 账户 / 登录流程 ---------- */
+function showAccountState() {
+  $('accountLoggedOut').style.display = auth.loggedIn ? 'none' : 'block';
+  $('accountLogin').style.display = 'none';
+  $('accountLoggedIn').style.display = auth.loggedIn ? 'block' : 'none';
+}
+$('btnGoLogin').addEventListener('click', () => {
+  $('accountLoggedOut').style.display = 'none';
+  $('accountLogin').style.display = 'block';
+  setTimeout(() => $('lfUser').focus(), 250);
+});
+$('btnOtherAccounts').addEventListener('click', () => toast('音乐服务账号管理（demo）'));
+$('btnOffline').addEventListener('click', () => { closeModal('accountModal'); toast('已进入离线模式'); });
+$('btnCloseAccount').addEventListener('click', () => closeModal('accountModal'));
+$('lfScan').addEventListener('click', () => toast('扫码登录（demo）'));
+
+function loginError(msg) {
+  const el = $('lfError');
+  el.textContent = msg; el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+$('loginForm').addEventListener('submit', e => {
+  e.preventDefault();
+  const user = $('lfUser').value.trim();
+  const pass = $('lfPass').value;
+  if (!user) { loginError('请输入手机号或邮箱'); $('lfUser').focus(); return; }
+  if (!pass) { loginError('请输入密码'); $('lfPass').focus(); return; }
+  if (pass.length < 4) { loginError('密码至少 4 位（demo 规则）'); return; }
+
+  const btn = $('lfSubmit');
+  btn.disabled = true; btn.textContent = '登录中…';
+  /* demo：600ms 假登录 */
+  setTimeout(() => {
+    btn.disabled = false; btn.textContent = '登 录';
+    auth.loggedIn = true;
+    auth.name = user.includes('@') ? user.split('@')[0] : user.replace(/(\d{3})\d{4}(\d{4})/, '$1****$2');
+    applyAuth();
+    showAccountState();
+    toast('登录成功，欢迎回来');
+  }, 600);
+});
+
+function applyAuth() {
+  /* 侧栏 chip */
+  $('accountChip').innerHTML = `
+    <div class="avatar" style="background:linear-gradient(140deg,#E6A23C,#C43A20)">${auth.name[0]?.toUpperCase() ?? 'M'}</div>
+    <span style="font-size:13px;font-weight:600">${auth.name}</span>`;
+  /* 设置页账户行 */
+  $('setAccountText').innerHTML = `
+    <div class="avatar" style="background:linear-gradient(140deg,#E6A23C,#C43A20)">${auth.name[0]?.toUpperCase() ?? 'M'}</div>
+    <div>
+      <div class="set-name">${auth.name}</div>
+      <div class="set-desc">已登录 · 点此管理账户</div>
+    </div>`;
+  /* 已登录 sheet 内容 */
+  $('accAvatarIn').textContent = auth.name[0]?.toUpperCase() ?? 'M';
+  $('accNameIn').textContent = auth.name;
+}
+
+$('btnLogout').addEventListener('click', () => {
+  auth.loggedIn = false;
+  $('accountChip').innerHTML = `
+    <div class="avatar">L</div>
+    <span style="font-size:13px;font-weight:600">未登录</span>`;
+  $('setAccountText').innerHTML = `
+    <div class="avatar">L</div>
+    <div>
+      <div class="set-name">登录网易云音乐</div>
+      <div class="set-desc">同步歌单、收藏与每日推荐</div>
+    </div>`;
+  showAccountState();
+  closeModal('accountModal');
+  toast('已退出登录');
+});
+$('btnMyProfile').addEventListener('click', () => toast('打开个人主页（demo）'));
+$('btnMyMessages').addEventListener('click', () => toast('私信与通知（demo）'));
+$('btnMyCloud').addEventListener('click', () => toast('云盘音乐（demo）'));
+
+</script>
+</body>
+</html>
