@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Musea
+Name[zh]=幕声 Musea
+Exec=Musea
+Icon=app.musea.player
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=Musea
