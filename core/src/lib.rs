@@ -2,16 +2,18 @@
 //! 模块职责：input（输入解析）/ source（来源解析）/ media（媒体转发）/
 //! session（队列与会话状态机）/ store（本地存储）/ engine（编排）。
 //! cxx 桥只做类型转换，不放业务规则。
+//! discovery/engine/error/search/session 对外公开，供 bindings/android 的 UniFFI 层复用；
+//! 其余模块仍只在 crate 内可见。
 
 mod bili;
-mod discovery;
-mod engine;
-mod error;
+pub mod discovery;
+pub mod engine;
+pub mod error;
 mod input;
 mod media;
 mod lyrics;
-mod search;
-mod session;
+pub mod search;
+pub mod session;
 mod source;
 mod store;
 
@@ -292,7 +294,7 @@ struct DiscoverySession(std::sync::Arc<std::sync::Mutex<Option<reqwest::header::
 fn new_discovery_session() -> Box<DiscoverySession> { Box::default() }
 
 /// Owned by the search worker; it never accesses playback state or SQLite.
-struct VideoSearch {
+pub struct VideoSearch {
     runtime: tokio::runtime::Runtime,
     client: reqwest::Client,
     initialized: bool,
@@ -300,7 +302,7 @@ struct VideoSearch {
     discovery_session: DiscoverySession,
 }
 
-fn new_video_search() -> Result<Box<VideoSearch>, Error> {
+pub fn new_video_search() -> Result<Box<VideoSearch>, Error> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
         .map_err(|e| Error::Internal(e.to_string()))?;
     Ok(Box::new(VideoSearch { runtime, client: search::client()?, initialized: false, account: bili::BiliSession::new()?, discovery_session: DiscoverySession::default() }))
@@ -313,51 +315,63 @@ impl VideoSearch {
         if let Ok(mut cookie) = self.discovery_session.0.lock() { *cookie = self.account.cookie().cloned(); }
     }
 
-    fn search_videos(&mut self, keyword: &str, page: u32) -> Result<ffi::SearchPage, Error> {
+    pub fn search_videos(&mut self, keyword: &str, page: u32) -> Result<ffi::SearchPage, Error> {
         let result = self.runtime.block_on(search::fetch(&self.client, &mut self.initialized, keyword, page))?;
         Ok(ffi::SearchPage {
             items: video_rows(result.items),
             has_more: result.has_more,
         })
     }
-    fn subtitles(&self, bvid: &str, cid: u64) -> Result<ffi::Subtitles, Error> {
+    pub fn subtitles(&self, bvid: &str, cid: u64) -> Result<ffi::Subtitles, Error> {
         self.runtime.block_on(lyrics::subtitles(&self.account, bvid, cid))
     }
 
-    fn generate_login(&mut self, attempt: u64) -> Result<ffi::LoginQr, Error> {
+    pub fn generate_login(&mut self, attempt: u64) -> Result<ffi::LoginQr, Error> {
         self.runtime.block_on(self.account.generate_login(attempt))
     }
-    fn poll_login(&mut self, attempt: u64) -> Result<String, Error> {
+    pub fn poll_login(&mut self, attempt: u64) -> Result<String, Error> {
         self.runtime.block_on(self.account.poll_login(attempt))
     }
-    fn commit_login(&mut self, attempt: u64) -> Result<ffi::LoginAccount, Error> {
+    pub fn commit_login(&mut self, attempt: u64) -> Result<ffi::LoginAccount, Error> {
         let result = self.account.commit_login(attempt);
         self.publish_discovery_session();
         result
     }
+    /// Hand the session to the platform credential store, never to UI state.
+    pub fn session_bytes(&self) -> Result<Vec<u8>, Error> {
+        self.account.cookie().map(|value| value.as_bytes().to_vec()).ok_or(Error::NoData)
+    }
+
+    pub fn restore_session(&mut self, saved: &[u8]) -> Result<String, Error> {
+        let saved = std::str::from_utf8(saved).map_err(|_| Error::InvalidInput)?;
+        let name = self.runtime.block_on(self.account.restore_session(saved))?;
+        self.publish_discovery_session();
+        Ok(name)
+    }
+
     fn restore_login(&mut self) -> Result<String, Error> {
         let result = self.runtime.block_on(self.account.restore_login());
         self.publish_discovery_session();
         result
     }
-    fn account_face(&self) -> String { self.account.account_face() }
-    fn cancel_login(&mut self, attempt: u64) { self.account.cancel_login(attempt); }
-    fn sign_out(&mut self) -> Result<(), Error> {
+    pub fn account_face(&self) -> String { self.account.account_face() }
+    pub fn cancel_login(&mut self, attempt: u64) { self.account.cancel_login(attempt); }
+    pub fn sign_out(&mut self) -> Result<(), Error> {
         let result = self.account.sign_out();
         self.publish_discovery_session();
         result
     }
-    fn comments(&mut self, bvid: &str, page: u32, root: u64) -> Result<ffi::CommentPage, Error> {
+    pub fn comments(&mut self, bvid: &str, page: u32, root: u64) -> Result<ffi::CommentPage, Error> {
         self.runtime.block_on(self.account.comments(bvid, page, root))
     }
 
-    fn discover(&self, seed: &str) -> Result<Vec<ffi::SearchItem>, Error> {
+    pub fn discover(&self, seed: &str) -> Result<Vec<ffi::SearchItem>, Error> {
         let cookie = self.discovery_session.0.lock().ok().and_then(|value| value.clone());
         self.runtime
             .block_on(discovery::fetch(&self.client, cookie.as_ref(), seed))
             .map(video_rows)
     }
-    fn discover_artists(&self, seed: &str) -> Result<Vec<ffi::Artist>, Error> {
+    pub fn discover_artists(&self, seed: &str) -> Result<Vec<ffi::Artist>, Error> {
         // The isolated artist worker uses public recommendations, never account credentials.
         self.runtime.block_on(discovery::discover_artists(&self.client, None, seed))
             .map(|rows| {
@@ -366,7 +380,15 @@ impl VideoSearch {
                     .collect()
             })
     }
-    fn preview_source(&self, bvid: &str, cid: u64) -> Result<String, Error> {
+    pub fn dash_preview(&self, bvid: &str, cid: u64) -> Result<Vec<String>, Error> {
+        if !input::is_bvid(bvid) || cid == 0 { return Err(Error::InvalidInput); }
+        let data = self.runtime.block_on(self.account.api("/x/player/playurl", &[
+            ("bvid", bvid), ("cid", &cid.to_string()), ("fnval", "16"), ("qn", "32"),
+        ]))?;
+        Ok(source::select_dash_video(&data)?.into_iter().map(Into::into).collect())
+    }
+
+    pub fn preview_source(&self, bvid: &str, cid: u64) -> Result<String, Error> {
         if !input::is_bvid(bvid) || cid == 0 { return Err(Error::InvalidInput); }
         let data = self.runtime.block_on(self.account.api("/x/player/playurl", &[
             ("bvid", bvid), ("cid", &cid.to_string()), ("fnval", "1"), ("platform", "html5"),
@@ -480,6 +502,7 @@ impl Library {
             bvid: track.bvid.clone(),
             cid: track.cid,
             title: track.title.clone(),
+            video_title: None,
             artist: track.artist.clone(),
             cover: track.cover.clone(),
         })

@@ -1,6 +1,5 @@
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Effects
 import QtQuick.Layouts
 
 Item {
@@ -24,27 +23,9 @@ Item {
         return separator >= 0 ? title.slice(separator + 3) : title
     }
 
-    component QueueCover: Item {
-        id: artwork
-        property url source
-        Rectangle {
-            anchors.fill: parent
-            radius: 8
-            color: theme.accentSoft
-            LineIcon { anchors.centerIn: parent; name: "music"; color: theme.accentDeep }
-        }
-        Image {
-            id: coverImage
-            anchors.fill: parent
-            source: artwork.source
-            sourceSize.width: 104
-            fillMode: Image.PreserveAspectCrop
-            asynchronous: true
-            visible: status === Image.Ready
-            layer.enabled: visible
-            layer.effect: MultiEffect { maskEnabled: true; maskSource: coverMask }
-        }
-        Rectangle { id: coverMask; anchors.fill: parent; radius: 8; visible: false; layer.enabled: true }
+    component QueueCover: CoverArtwork {
+        radius: theme.radiusCover
+        decodeWidth: 104
     }
 
     ColumnLayout {
@@ -69,7 +50,7 @@ Item {
                 entries.forceActiveFocus(Qt.TabFocusReason)
             }
             background: Rectangle {
-                color: nowPlaying.hovered ? theme.bgInset : theme.bgWindow
+                color: nowPlaying.hovered ? theme.accentSoft : theme.surfaceSoft
                 border.width: nowPlaying.visualFocus ? 1 : 0
                 border.color: theme.accentDeep
                 radius: 12
@@ -207,7 +188,8 @@ Item {
                         textFormat: Text.PlainText
                         elide: Text.ElideRight
                         color: track.highlighted ? theme.accentDeep : theme.text1
-                        font.weight: track.highlighted ? Font.DemiBold : Font.Normal
+                        font.pixelSize: theme.body
+                        font.weight: track.highlighted ? Font.DemiBold : Font.Medium
                     }
                     Label {
                         Layout.fillWidth: true

@@ -1,0 +1,13 @@
+[package]
+name = "musea_android"
+version = "0.1.0"
+edition = "2024"
+publish = false
+# 不要加 description 等字段里的中文：桌面端的 Corrosion 在 Windows 上解析 cargo metadata 时会转码失败。
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+musea_core = { path = "../../core" }
+uniffi = "0.33"

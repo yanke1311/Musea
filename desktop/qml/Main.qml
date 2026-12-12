@@ -248,7 +248,7 @@ ApplicationWindow {
         queueOpen: sidePanel.visible && sidePanel.mode === "queue"
         commentsOpen: sidePanel.visible && sidePanel.mode === "comments"
         floatingLyricsOpen: root.floatingLyrics
-        bubbleEnabled: preferences.lyricsVisible && !root.immersive
+        bubbleText: preferences.lyricsVisible && !root.immersive ? immersivePage.activeText : ""
         motionEnabled: !preferences.reduceMotion
         onOpenImmersive: root.showImmersive(!root.immersive)
         onToggleFloatingLyrics: root.floatingLyrics = !root.floatingLyrics
@@ -291,7 +291,7 @@ ApplicationWindow {
         visible: root.floatingLyrics && root.player.currentEntryId !== 0
         x: root.x + (root.width - width) / 2
         y: root.y + root.height - height - 96
-        line: immersivePage.activeLine >= 0 ? root.player.lyricRows[immersivePage.activeLine]?.text || "" : root.player.lyricRows[0]?.text || ""
+        line: immersivePage.activeText
         status: root.player.lyricRows.length ? "" : root.player.lyricStatus || "在播放页开启 AI 读取 B 站字幕"
         typography: immersivePage.lyricTypography
         subtitleLanguage: root.player.subtitleLanguage

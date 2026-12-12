@@ -103,18 +103,6 @@ Item {
         return title.replace(new RegExp("([" + cjk + "]) +(?=[" + cjk + "])", "g"), "$1").trim()
     }
 
-    // 长标题按语义折成均衡两行，避免 hero 窄栏出现孤字行
-    function heroTitle(title) {
-        const t = tidyTitle(title)
-        if (t.length <= 8) return t
-        let half = Math.ceil(t.length / 2)
-        const space = t.lastIndexOf(" ", half)
-        if (space > 0 && space >= half - 6) half = space
-        const floor = Math.max(1, Math.ceil(t.length / 2) - 6)
-        while (half > floor && /[A-Za-z0-9]/.test(t[half - 1]) && /[A-Za-z0-9]/.test(t[half])) half--
-        return t.slice(0, half).trim() + "\n" + t.slice(half).trim()
-    }
-
     function calendarDay(date) {
         return Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000)
     }
@@ -131,31 +119,9 @@ Item {
     onVisibleChanged: if (visible) syncFeaturedDate()
     Timer { interval: 60000; repeat: true; running: home.visible; onTriggered: home.syncFeaturedDate() }
 
-    component Artwork: Item {
-        id: tile
-        property url source
-        property int radius: theme.radiusCard
-        property color base: theme.accentSoft
-        property bool shadowed: true
-        Rectangle { anchors.fill: parent; radius: tile.radius; color: tile.base }
-        Image {
-            anchors.fill: parent
-            source: tile.source
-            sourceSize.width: 500
-            fillMode: Image.PreserveAspectCrop
-            asynchronous: !String(source).startsWith("file:")
-            layer.enabled: status === Image.Ready
-            layer.effect: MultiEffect {
-                maskEnabled: true
-                maskSource: tileMask
-                shadowEnabled: tile.shadowed
-                shadowColor: Qt.rgba(0, 0, 0, theme.elevation1.alpha)
-                shadowBlur: theme.elevation1.blur
-                shadowVerticalOffset: theme.elevation1.offset
-                shadowHorizontalOffset: 0
-            }
-        }
-        Rectangle { id: tileMask; anchors.fill: parent; radius: tile.radius; visible: false; layer.enabled: true }
+    component Artwork: CoverArtwork {
+        radius: theme.radiusCard
+        decodeWidth: 500
     }
 
     component PlayBadge: Button {
@@ -171,7 +137,7 @@ Item {
         Behavior on scale { enabled: home.motionEnabled; NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
         Accessible.name: "立即播放"
         contentItem: Item {
-            LineIcon { anchors.centerIn: parent; width: 15; height: 15; name: "play"; color: theme.accentInk }
+            LineIcon { anchors.centerIn: parent; width: Math.round(badge.width * 0.48); height: width; name: "play"; color: theme.accentInk }
         }
         background: Rectangle {
             radius: height / 2
@@ -179,7 +145,7 @@ Item {
             layer.enabled: true
             layer.effect: MultiEffect {
                 shadowEnabled: true
-                shadowColor: Qt.alpha(theme.accent, 0.45)
+                shadowColor: Qt.alpha(theme.text1, 0.22)
                 shadowBlur: 0.35
                 shadowVerticalOffset: 3
             }
@@ -235,7 +201,7 @@ Item {
                     text: home.accountName ? home.greeting + "，" + home.accountName + "。" : home.greeting + "。"
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
-                    font.pixelSize: sections.width < 560 ? 32 : 40
+                    font.pixelSize: sections.width < 560 ? 27 : 33
                     font.weight: Font.Bold
                     color: theme.text1
                 }
@@ -278,7 +244,7 @@ Item {
                     readonly property int step: coverSize + spacing
                     readonly property int spacing: 16
                     Layout.fillWidth: true
-                    implicitHeight: coverSize + 44
+                    implicitHeight: coverSize + Math.max(50, theme.body + theme.caption + 24)
 
                     ItemDelegate {
                         id: hero
@@ -292,147 +258,103 @@ Item {
                         background: Item {}
                         contentItem: Item {
                             id: heroContent
-                            readonly property bool ambient: ambientImage.status === Image.Ready
+                            readonly property int inset: width < 300 ? 14 : 20
                             Rectangle {
-                                width: parent.width
-                                height: reel.coverSize
+                                anchors.fill: parent
+                                color: theme.record
                                 radius: theme.radiusCard
-                                gradient: Gradient {
-                                    orientation: Gradient.Horizontal
-                                    GradientStop { position: 0; color: theme.heroLight }
-                                    GradientStop { position: 0.43; color: theme.heroMid }
-                                    GradientStop { position: 1; color: theme.heroDeep }
-                                }
-                                layer.enabled: true
-                                layer.effect: MultiEffect {
-                                    shadowEnabled: true
-                                    shadowColor: Qt.rgba(0, 0, 0, theme.elevation2.alpha)
-                                    shadowBlur: theme.elevation2.blur
-                                    shadowVerticalOffset: theme.elevation2.offset
-                                }
-                            }
-                            // 氛围底：封面放大模糊 + 暗遮罩，底色直接取自内容，换一首自动跟随；封面未就绪时回退薄荷渐变
-                            Item {
-                                id: heroAmbient
-                                width: parent.width
-                                height: reel.coverSize
-                                opacity: heroContent.ambient ? 1 : 0
-                                Behavior on opacity { enabled: home.motionEnabled; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
-                                Image {
-                                    id: ambientImage
-                                    anchors.fill: parent
-                                    anchors.leftMargin: -parent.width * 0.25
-                                    anchors.rightMargin: -parent.width * 0.25
-                                    anchors.topMargin: -parent.height * 0.4
-                                    anchors.bottomMargin: -parent.height * 0.4
-                                    source: home.featured ? home.featured.cover : ""
-                                    sourceSize.width: 500
-                                    fillMode: Image.PreserveAspectCrop
-                                    asynchronous: !String(source).startsWith("file:")
-                                    layer.enabled: status === Image.Ready
-                                    layer.effect: MultiEffect {
-                                        blurEnabled: true
-                                        blur: 0.9
-                                        blurMax: 64
-                                        saturation: 0.32
-                                    }
-                                }
-                                Rectangle {
-                                    anchors.fill: parent
-                                    gradient: Gradient {
-                                        orientation: Gradient.Horizontal
-                                        GradientStop { position: 0; color: Qt.rgba(0.03, 0.05, 0.08, 0.80) }
-                                        GradientStop { position: 0.52; color: Qt.rgba(0.03, 0.05, 0.08, 0.53) }
-                                        GradientStop { position: 1; color: Qt.rgba(0.03, 0.05, 0.08, 0.14) }
-                                    }
-                                }
                                 layer.enabled: true
                                 layer.effect: MultiEffect {
                                     maskEnabled: true
                                     maskSource: heroMask
+                                    autoPaddingEnabled: false
+                                    maskThresholdMin: 0.5
+                                    maskSpreadAtMin: 1
+                                }
+                                Image {
+                                    anchors.fill: parent
+                                    source: home.featured?.cover || ""
+                                    sourceSize.width: 900
+                                    asynchronous: !String(source).startsWith("file:")
+                                    fillMode: Image.PreserveAspectCrop
+                                    opacity: status === Image.Ready ? 1 : 0
+                                    scale: home.motionEnabled && hero.hovered ? 1.035 : 1
+                                    Behavior on scale { enabled: home.motionEnabled; NumberAnimation { duration: 380; easing.type: Easing.OutCubic } }
+                                    Behavior on opacity { enabled: home.motionEnabled; NumberAnimation { duration: 220 } }
+                                }
+                                Rectangle {
+                                    anchors.fill: parent
+                                    gradient: Gradient {
+                                        GradientStop { position: 0; color: "#48091013" }
+                                        GradientStop { position: 0.36; color: "#54091013" }
+                                        GradientStop { position: 0.72; color: "#ca090e12" }
+                                        GradientStop { position: 1; color: "#ec090e12" }
+                                    }
                                 }
                             }
                             Rectangle {
                                 id: heroMask
-                                width: parent.width
-                                height: reel.coverSize
+                                anchors.fill: parent
                                 radius: theme.radiusCard
                                 visible: false
                                 layer.enabled: true
                             }
                             Rectangle {
-                                anchors.fill: heroAmbient
+                                anchors.fill: parent
                                 radius: theme.radiusCard
                                 color: "transparent"
-                                border.width: hero.visualFocus ? 2 : 0
-                                border.color: heroContent.ambient ? Qt.rgba(1, 1, 1, 0.85) : theme.accentDeep
-                                visible: hero.visualFocus
+                                border.width: hero.visualFocus ? 2 : 1
+                                border.color: hero.visualFocus ? "white" : "#18000000"
                             }
-                            Artwork {
-                                id: heroCover
-                                anchors.right: parent.right
-                                anchors.rightMargin: 12
-                                y: (reel.coverSize - height) / 2
-                                width: Math.min(parent.width * 0.46, reel.coverSize - 24)
-                                height: width
-                                source: home.featured ? home.featured.cover : ""
-                                scale: home.motionEnabled && hero.hovered ? 1.025 : 1
-                                Behavior on scale { enabled: home.motionEnabled; NumberAnimation { duration: 175; easing.type: Easing.OutCubic } }
+                            Label {
+                                anchors.left: parent.left
+                                anchors.top: parent.top
+                                anchors.margins: heroContent.inset
+                                text: hero.hovered || hero.visualFocus ? "查看选集  ›" : "主推"
+                                font.pixelSize: theme.caption
+                                font.weight: Font.DemiBold
+                                font.letterSpacing: 1
+                                color: "white"
+                                padding: 4
+                                leftPadding: 10
+                                rightPadding: 10
+                                background: Rectangle { radius: height / 2; color: "#850c1214"; border.color: "#38ffffff" }
                             }
                             Column {
                                 anchors.left: parent.left
-                                anchors.leftMargin: 16
-                                y: (reel.coverSize - height) / 2
-                                width: parent.width * 0.43
+                                anchors.bottom: parent.bottom
+                                anchors.margins: heroContent.inset
+                                width: heroPlay.x - x - 12
                                 spacing: 5
-                                Label { text: "主推"; color: heroContent.ambient ? Qt.rgba(1, 1, 1, 0.78) : theme.accentDeep; font.pixelSize: theme.caption; font.weight: Font.Medium }
                                 Label {
                                     width: parent.width
-                                    text: home.featured ? home.heroTitle(home.featured.title) : "音乐精选"
+                                    text: home.featured ? home.tidyTitle(home.featured.title) : "音乐精选"
                                     textFormat: Text.PlainText
                                     wrapMode: Text.Wrap
                                     maximumLineCount: 2
                                     elide: Text.ElideRight
-                                    lineHeight: 1.3
-                                    lineHeightMode: Text.ProportionalHeight
-                                    font.pixelSize: 18
-                                    font.weight: Font.DemiBold
-                                    color: heroContent.ambient ? "#ffffff" : theme.text1
-                                    style: heroContent.ambient ? Text.Raised : Text.Normal
-                                    styleColor: Qt.rgba(0, 0, 0, 0.35)
+                                    font.pixelSize: hero.width >= 340 ? 22 : 18
+                                    font.weight: Font.Bold
+                                    color: "white"
                                 }
                                 Label {
-                                    text: "查看选集  ›"
-                                    topPadding: 4
-                                    bottomPadding: 4
-                                    leftPadding: 12
-                                    rightPadding: 12
+                                    width: parent.width
+                                    text: home.featured?.author || ""
+                                    textFormat: Text.PlainText
+                                    elide: Text.ElideRight
+                                    color: "#deffffff"
                                     font.pixelSize: theme.caption
-                                    color: heroContent.ambient ? "#ffffff" : theme.accentDeep
-                                    background: Rectangle {
-                                        radius: height / 2
-                                        color: heroContent.ambient ? Qt.rgba(1, 1, 1, 0.16) : Qt.alpha(theme.bgContent, 0.75)
-                                        border.width: heroContent.ambient ? 1 : 0
-                                        border.color: Qt.rgba(1, 1, 1, 0.26)
-                                    }
                                 }
                             }
                             PlayBadge {
-                                anchors.right: heroCover.right
-                                anchors.rightMargin: 8
-                                anchors.bottom: heroCover.bottom
-                                anchors.bottomMargin: 10
+                                id: heroPlay
+                                anchors.right: parent.right
+                                anchors.bottom: parent.bottom
+                                anchors.margins: heroContent.inset
+                                implicitWidth: hero.width >= 340 ? 44 : 38
+                                implicitHeight: implicitWidth
                                 reveal: home.featured && !home.controller.busy ? 1 : 0
                                 onClicked: if (home.featured) home.controller.playResult(home.featured.bvid)
-                            }
-                            Label {
-                                y: reel.coverSize + 5
-                                width: parent.width
-                                text: home.featured ? home.featured.author : ""
-                                textFormat: Text.PlainText
-                                elide: Text.ElideRight
-                                color: theme.text2
-                                font.pixelSize: theme.caption
                             }
                         }
                     }
@@ -466,7 +388,7 @@ Item {
                                         required property int index
                                         objectName: "featuredTile"
                                         Layout.preferredWidth: reel.coverSize
-                                        Layout.preferredHeight: reel.coverSize + 44
+                                        Layout.preferredHeight: reel.implicitHeight
                                         Layout.alignment: Qt.AlignTop
                                         padding: 0
                                         enabled: !home.controller.busy
@@ -483,9 +405,6 @@ Item {
                                                 id: tileCover
                                                 width: parent.width
                                                 height: width
-                                                scale: feature.index === Math.round(track.contentX / reel.step) ? 1 : 0.86
-                                                transformOrigin: Item.Center
-                                                Behavior on scale { enabled: home.motionEnabled; NumberAnimation { duration: 320; easing.type: Easing.OutCubic } }
                                                 Artwork {
                                                     anchors.fill: parent
                                                     radius: 12
@@ -494,14 +413,6 @@ Item {
                                                         y: home.motionEnabled && feature.hovered ? -2 : 0
                                                         Behavior on y { enabled: home.motionEnabled; NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
                                                     }
-                                                }
-                                                Rectangle {
-                                                    anchors.fill: parent
-                                                    radius: 12
-                                                    color: "transparent"
-                                                    border.color: Qt.rgba(1, 1, 1, 0.62)
-                                                    opacity: feature.index === Math.round(track.contentX / reel.step) ? 1 : 0
-                                                    Behavior on opacity { enabled: home.motionEnabled; NumberAnimation { duration: 320 } }
                                                 }
                                                 PlayBadge {
                                                     anchors.right: parent.right
@@ -514,10 +425,9 @@ Item {
                                             }
                                             Column {
                                                 spacing: 4
-                                                x: Math.round(tileCover.width * (1 - tileCover.scale) / 2)
-                                                y: tileCover.height - x + 5
-                                                width: parent.width - 2 * x
-                                                Label { width: parent.width; text: feature.modelData.title; textFormat: Text.PlainText; elide: Text.ElideRight; color: theme.text1; font.pixelSize: theme.body; renderType: Text.QtRendering }
+                                                y: tileCover.height + 7
+                                                width: parent.width
+                                                Label { width: parent.width; text: feature.modelData.title; textFormat: Text.PlainText; elide: Text.ElideRight; color: theme.text1; font.pixelSize: theme.body; font.weight: Font.Medium; renderType: Text.QtRendering }
                                                 Label { width: parent.width; text: feature.modelData.author; textFormat: Text.PlainText; elide: Text.ElideRight; color: theme.text2; font.pixelSize: theme.caption; renderType: Text.QtRendering }
                                             }
                                         }
@@ -538,9 +448,8 @@ Item {
                                 height: 34
                                 padding: 0
                                 text: modelData < 0 ? "上一张推荐" : "下一张推荐"
-                                visible: limit > 1
+                                visible: limit > 1 && enabled
                                 enabled: modelData < 0 ? reel.targetX > 0 : reel.targetX < limit
-                                opacity: enabled ? 1 : 0.4
                                 onClicked: reel.targetX = Math.max(0, Math.min(limit, reel.targetX + modelData * reel.step))
                                 contentItem: Item {
                                     LineIcon {
@@ -626,7 +535,7 @@ Item {
                                 Item {
                                     Layout.preferredWidth: 56
                                     Layout.preferredHeight: 56
-                                    Artwork { anchors.fill: parent; radius: theme.radiusCover; source: track.modelData.cover; shadowed: false }
+                                    Artwork { anchors.fill: parent; radius: theme.radiusCover; source: track.modelData.cover }
                                     PlayBadge {
                                         anchors.centerIn: parent
                                         implicitWidth: 28
@@ -647,7 +556,7 @@ Item {
                                         font.pixelSize: theme.body
                                         font.weight: home.controller.currentBvid === track.modelData.bvid ? Font.Medium : Font.Normal
                                     }
-                                    Label { Layout.fillWidth: true; text: track.modelData.author; textFormat: Text.PlainText; elide: Text.ElideRight; color: theme.text2; font.pixelSize: 12 }
+                                    Label { Layout.fillWidth: true; text: track.modelData.author; textFormat: Text.PlainText; elide: Text.ElideRight; color: theme.text2; font.pixelSize: theme.caption }
                                 }
                                 HeartButton {
                                     visible: track.hovered || track.activeFocus || marked

@@ -5,8 +5,8 @@ QtObject {
     readonly property color bgWindow: ThemePalette.colors.window
     readonly property color bgContent: "#ffffff"
     readonly property color bgInset: ThemePalette.colors.inset
-    readonly property color bgHover: Qt.rgba(0, 0, 0, 0.06)
-    readonly property color bgPressed: Qt.rgba(0, 0, 0, 0.10)
+    readonly property color bgHover: Qt.alpha(text1, 0.055)
+    readonly property color bgPressed: Qt.alpha(text1, 0.09)
     readonly property color accent: ThemePalette.colors.accent
     readonly property color accentHover: ThemePalette.colors.hover
     // Solid theme-color actions consistently use white; plain/soft surfaces retain accentDeep.
@@ -18,9 +18,9 @@ QtObject {
     readonly property color heroDeep: ThemePalette.colors.heroDeep
     readonly property color stageTop: ThemePalette.colors.stage
     readonly property color record: ThemePalette.colors.record
-    readonly property color text1: "#1c201e"
-    readonly property color text2: "#6e7673"
-    readonly property color text3: "#b3bab6"
+    readonly property color text1: "#172420"
+    readonly property color text2: "#606d68"
+    readonly property color text3: "#88958f"
     readonly property color divider: Qt.rgba(0, 0, 0, 0.08)
     readonly property color danger: "#F04C4C"
     readonly property color dangerInk: "#a3312a"
@@ -54,9 +54,9 @@ QtObject {
         for (let i = 0; i < name.length; i++) hash = (hash * 31 + name.charCodeAt(i)) >>> 0
         return contentHues[hash % contentHues.length]
     }
-    // 字号 hierarchy 借鉴 QQ 音乐：正文 13/400、区块标题 20/500、强调 600
+    readonly property color surfaceSoft: Qt.tint(bgContent, Qt.alpha(bgInset, 0.55))
     readonly property real fontScale: Math.max(85, Math.min(125, ThemePalette.fontScale)) / 100
-    readonly property int body: Math.round(13 * fontScale)
+    readonly property int body: Math.round(14 * fontScale)
     readonly property int caption: Math.round(12 * fontScale)
     readonly property int title: Math.round(20 * fontScale)
     readonly property int display: Math.round(30 * fontScale)
@@ -65,6 +65,10 @@ QtObject {
     readonly property real leading: 1.45
     readonly property var playOrderNames: ["顺序播放", "列表循环", "单曲循环", "随机播放"]
     readonly property var playOrderIcons: ["order", "repeat", "repeatOne", "shuffle"]
+
+    function subtitleKind(language) {
+        return !language || language.startsWith("ai-") ? "AI" : "CC"
+    }
 
     function formatTime(ms) {
         const seconds = Math.floor(Math.max(0, ms) / 1000)

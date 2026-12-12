@@ -64,7 +64,7 @@ MuseaDialog {
         contentItem: Label {
             text: choice.displayText
             color: choice.enabled ? theme.text1 : theme.text2
-            font.pixelSize: 13
+            font.pixelSize: Math.round(13 * theme.fontScale)
             verticalAlignment: Text.AlignVCenter
         }
         indicator: LineIcon {
@@ -90,7 +90,7 @@ MuseaDialog {
             height: 32
             leftPadding: 8
             text: modelData
-            font.pixelSize: 13
+            font.pixelSize: Math.round(13 * theme.fontScale)
             highlighted: choice.highlightedIndex === index
             background: Rectangle {
                 radius: 6

@@ -88,7 +88,8 @@ Item {
                             textFormat: Text.PlainText
                             elide: Text.ElideRight
                             color: row.current ? theme.accentDeep : theme.text1
-                            font.weight: row.current ? Font.Medium : Font.Normal
+                            font.pixelSize: theme.body
+                            font.weight: row.current ? Font.DemiBold : Font.Medium
                         }
                         Label {
                             Layout.fillWidth: true
@@ -96,7 +97,7 @@ Item {
                             textFormat: Text.PlainText
                             elide: Text.ElideRight
                             color: theme.text2
-                            font.pixelSize: 12
+                            font.pixelSize: theme.caption
                         }
                     }
                     HeartButton {

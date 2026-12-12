@@ -37,6 +37,8 @@ pub struct Track {
     pub bvid: String,
     pub cid: u64,
     pub title: String,
+    /// 视频本身的标题。多分 P 时 title 是「视频标题 · 分 P 名」；从本地数据恢复时可能未知。
+    pub video_title: Option<String>,
     pub artist: String,
     pub cover: String,
 }
@@ -334,7 +336,7 @@ mod tests {
     use super::*;
 
     fn track(n: u64) -> Track {
-        Track { bvid: format!("BV{n:010}"), cid: n, title: format!("曲{n}"), artist: "UP".into(), cover: String::new() }
+        Track { bvid: format!("BV{n:010}"), cid: n, title: format!("曲{n}"), video_title: None, artist: "UP".into(), cover: String::new() }
     }
     fn start(intent: Intent) -> (u64, u64) {
         match intent { Intent::Start { session, entry_id, .. } => (session, entry_id), other => panic!("期望 Start，得到 {other:?}") }

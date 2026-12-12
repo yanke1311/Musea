@@ -17,36 +17,22 @@ Item {
     property bool commentsOpen: false
     property bool motionEnabled: true
     property bool queueOpen: false
-    property bool bubbleEnabled: false
+    property string bubbleText: ""
     readonly property bool hasPopup: volumePopup.visible || orderMenu.visible || moreMenu.visible
     readonly property bool playing: controller.media && controller.media.playbackState === MediaPlayer.PlayingState
     readonly property color controlInk: theme.text1
     readonly property color controlMuted: theme.text2
     property real browsingLeft: 0
     readonly property int capsuleInset: 16
-    readonly property int restingCapsuleHeight: 60
+    readonly property int restingCapsuleHeight: 64
     readonly property int restingBottomInset: 9
     readonly property int coverInset: 9
-    readonly property int restingCoverSize: 44
+    readonly property int restingCoverSize: 46
     // The flight starts at the browsing endpoint even while the dock is morphing.
     readonly property rect restingCoverRect: Qt.rect(
         browsingLeft + capsuleInset + coverInset,
         y + height - restingBottomInset - (restingCapsuleHeight + restingCoverSize) / 2,
         restingCoverSize, restingCoverSize)
-    readonly property string bubbleText: {
-        if (!bubbleEnabled || expanded || controller.currentEntryId === 0 || !controller.media) return ""
-        const rows = controller.lyricRows
-        if (!rows.length) return ""
-        const ms = controller.media.position - Math.max(-5000, Math.min(5000, ThemePalette.lyricOffsetMs))
-        let lo = 0, hi = rows.length
-        while (lo < hi) {
-            const mid = (lo + hi) >> 1
-            if (rows[mid].ms <= ms) lo = mid + 1
-            else hi = mid
-        }
-        const line = rows[lo - 1]
-        return line && (line.endMs === undefined || ms < line.endMs) ? line.text : ""
-    }
     signal openImmersive()
     signal toggleFloatingLyrics()
     signal showComments()
@@ -122,11 +108,12 @@ Item {
         onClicked: bar.openImmersive()
         contentItem: RowLayout {
             spacing: 6
-            Label { text: "词"; color: bar.controlMuted; font.pixelSize: theme.caption }
+            LineIcon { name: "music"; color: theme.accentDeep; Layout.preferredWidth: 15; Layout.preferredHeight: 15 }
             Label {
                 text: bar.bubbleText
                 textFormat: Text.PlainText
                 color: bar.controlInk
+                font.weight: Font.DemiBold
                 font.pixelSize: theme.body
                 elide: Text.ElideRight
                 Layout.maximumWidth: 420
@@ -174,6 +161,7 @@ Item {
         readonly property real availableWidth: Math.max(0, bar.width - 2 * bar.capsuleInset)
         width: availableWidth + (Math.min(1120, availableWidth) - availableWidth) * bar.stageBlend
         height: bar.restingCapsuleHeight + 4 * bar.stageBlend
+        readonly property real corner: Math.min(height / 2, theme.radiusLg + 6 * bar.stageBlend)
 
         ShaderEffectSource {
             id: glassSample
@@ -186,7 +174,7 @@ Item {
             }
             visible: false
         }
-        Rectangle { id: glassMask; anchors.fill: parent; radius: height / 2; visible: false; layer.enabled: true }
+        Rectangle { id: glassMask; anchors.fill: parent; radius: capsule.corner; visible: false; layer.enabled: true }
         MultiEffect {
             anchors.fill: parent
             source: glassSample
@@ -202,18 +190,18 @@ Item {
         }
         Rectangle {
             anchors.fill: parent
-            radius: height / 2
+            radius: capsule.corner
             gradient: Gradient {
                 GradientStop { position: 0; color: Qt.alpha(theme.bgContent, theme.glassOpacity) }
-                GradientStop { position: 1; color: Qt.alpha(theme.bgContent, theme.glassOpacity * 0.75) }
+                GradientStop { position: 1; color: Qt.alpha(theme.bgContent, theme.glassOpacity * 0.88) }
             }
-            border.color: Qt.alpha(theme.bgContent, 0.98)
+            border.color: bar.expanded ? Qt.alpha(theme.bgContent, 0.94) : Qt.alpha(theme.text1, 0.08)
             layer.enabled: true
             layer.effect: MultiEffect {
                 shadowEnabled: true
-                shadowColor: Qt.alpha(theme.text1, 0.22)
+                shadowColor: Qt.alpha(theme.text1, 0.15)
                 shadowBlur: 0.8
-                shadowVerticalOffset: 7
+                shadowVerticalOffset: 4
             }
         }
 
@@ -272,7 +260,7 @@ Item {
                         text: bar.expanded && bar.controller.title.includes(" · ")
                             ? bar.controller.title.split(" · ").pop() : bar.controller.title || "未在播放"
                         font.pixelSize: theme.body
-                        font.weight: Font.Medium
+                        font.weight: Font.DemiBold
                         color: bar.controller.title ? bar.controlInk : theme.text2
                         elide: Text.ElideRight
                         textFormat: Text.PlainText
@@ -474,10 +462,10 @@ Item {
                     Layout.fillWidth: true
                     spacing: 8
                     Label {
-                        Layout.preferredWidth: 35
+                        Layout.preferredWidth: Math.max(35, implicitWidth)
                         horizontalAlignment: Text.AlignRight
                         text: theme.formatTime(seek.pressed ? seek.value : (bar.controller.media ? bar.controller.media.position : 0))
-                        font.pixelSize: 11
+                        font.pixelSize: theme.caption
                         font.family: theme.numericFont
                         font.weight: Font.Medium
                         font.letterSpacing: 0.3
@@ -498,9 +486,10 @@ Item {
                             y: (seek.height - height) / 2
                             width: seek.availableWidth
                             height: seek.hovered || seek.pressed ? 6 : 4
-                            radius: 2
+                            radius: height / 2
+                            Behavior on height { enabled: bar.motionEnabled; NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                             color: bar.expanded ? Qt.alpha(theme.text1, 0.17) : theme.bgInset
-                            Rectangle { height: parent.height; width: parent.width * seek.visualPosition; radius: 2; color: theme.accent }
+                            Rectangle { height: parent.height; width: parent.width * seek.visualPosition; radius: height / 2; color: theme.accent }
                         }
                         handle: Rectangle {
                             x: seek.visualPosition * (seek.availableWidth - width)
@@ -508,10 +497,12 @@ Item {
                             width: 12
                             height: 12
                             radius: width / 2
-                            color: seek.enabled ? theme.bgContent : theme.text3
-                            opacity: seek.hovered || seek.pressed || seek.visualFocus ? 1 : 0
-                            border.width: seek.visualFocus ? 2 : 0
-                            border.color: bar.controlInk
+                            visible: seek.enabled
+                            color: theme.accent
+                            scale: seek.hovered || seek.pressed || seek.visualFocus ? 1 : 0.65
+                            Behavior on scale { enabled: bar.motionEnabled; NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+                            border.width: seek.visualFocus ? 2 : 1
+                            border.color: seek.visualFocus ? bar.controlInk : theme.bgContent
                         }
                         Binding on value {
                             when: !seek.pressed
@@ -528,9 +519,9 @@ Item {
                         }
                     }
                     Label {
-                        Layout.preferredWidth: 35
-                        text: theme.formatTime(bar.controller.media ? bar.controller.media.duration : 0)
-                        font.pixelSize: 11
+                        Layout.preferredWidth: Math.max(35, implicitWidth)
+                        text: bar.controller.media?.duration > 0 ? theme.formatTime(bar.controller.media.duration) : "--:--"
+                        font.pixelSize: theme.caption
                         font.family: theme.numericFont
                         font.weight: Font.Medium
                         font.letterSpacing: 0.3
@@ -553,7 +544,7 @@ Item {
                         text: dock.text
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
-                        font.pixelSize: 11
+                        font.pixelSize: theme.caption
                         font.weight: Font.DemiBold
                         color: dock.marked ? theme.accentDeep : bar.controlMuted
                     }
@@ -583,9 +574,9 @@ Item {
                 }
                 DockButton {
                     visible: bar.expanded && bar.controller.currentBvid.length > 0
-                    text: bar.controller.subtitlesBusy ? "…" : "AI"
+                    text: bar.controller.subtitlesBusy ? "…" : theme.subtitleKind(bar.controller.subtitleLanguage)
                     marked: bar.controller.subtitlesEnabled
-                    Accessible.name: bar.controller.subtitlesEnabled ? "关闭 AI / B 站字幕" : "开启 AI / B 站字幕"
+                    Accessible.name: bar.controller.subtitlesEnabled ? "关闭字幕" : "开启 B 站字幕"
                     ToolTip.text: bar.controller.lyricStatus || Accessible.name
                     onClicked: bar.controller.toggleSubtitles()
                 }

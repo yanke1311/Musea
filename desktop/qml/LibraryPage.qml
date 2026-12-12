@@ -39,7 +39,7 @@ Item {
             Layout.preferredWidth: 260
             Layout.fillHeight: true
             padding: 14
-            background: Rectangle { radius: 14; color: theme.bgInset }
+            background: Rectangle { radius: theme.radiusCard; color: theme.surfaceSoft }
 
             ColumnLayout {
                 anchors.fill: parent
@@ -97,6 +97,8 @@ Item {
                                 Label {
                                     Layout.fillWidth: true
                                     text: model.name
+                                    font.pixelSize: theme.body
+                                    color: theme.text1
                                     textFormat: Text.PlainText
                                     elide: Text.ElideRight
                                     font.weight: Font.Medium

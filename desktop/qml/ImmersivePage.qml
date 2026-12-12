@@ -16,7 +16,7 @@ Item {
     property bool motionEnabled: true
     property int lyricSizeOffset: 0
     readonly property int lyricSize: Math.round(Math.max(19, Math.min(22, compositionWidth * 0.017))) + lyricSizeOffset
-    readonly property int lyricLineHeight: Math.round(lyricSize * 1.4)
+    readonly property int lyricLineHeight: Math.round(lyricSize * 1.48)
     readonly property string metadataFont: typeface.familyFor(controller.title + " " + controller.artist, "")
     property int toolsRightInset: 28
     property real panelInset: 0
@@ -35,11 +35,11 @@ Item {
     }
     onVideoRequestedChanged: controller.setVideoPreviewActive(videoRequested)
     property bool browsingLyrics: false
-    function playFromLyric(index) {
+    function seekToLyric(index, resume = false) {
         const rows = controller.lyricRows
         if (index < 0 || index >= rows.length) return
         controller.seek(Math.max(0, rows[index].ms + ThemePalette.lyricOffsetMs))
-        if (controller.media.playbackState !== MediaPlayer.PlayingState) controller.togglePlay()
+        if (resume && controller.media.playbackState !== MediaPlayer.PlayingState) controller.togglePlay()
         followCurrentLine()
     }
     property real discAngle: 0
@@ -75,6 +75,7 @@ Item {
         const line = rows[lo - 1]
         return line && (line.endMs === undefined || ms < line.endMs) ? lo - 1 : -1
     }
+    readonly property string activeText: controller.lyricRows[activeLine]?.text ?? ""
     onActiveLineChanged: if (!browsingLyrics && activeLine >= 0) lyrics.currentIndex = activeLine
     onVisibleChanged: if (visible) followCurrentLine()
     Timer { id: resumeLyrics; interval: 3000; onTriggered: stage.followCurrentLine() }
@@ -111,15 +112,24 @@ Item {
             blurMax: 64
             blurMultiplier: 1.8
             blur: 1
-            saturation: -0.12
+            saturation: -0.32
             opacity: backdrop.status === Image.Ready ? 0.82 : 0
             Behavior on opacity { enabled: stage.motionEnabled; NumberAnimation { duration: 600 } }
         }
         Rectangle {
             anchors.fill: parent
             gradient: Gradient {
-                GradientStop { position: 0; color: Qt.alpha(theme.heroLight, 0.68) }
-                GradientStop { position: 1; color: Qt.alpha(theme.stageTop, 0.56) }
+                GradientStop { position: 0; color: Qt.alpha(theme.heroLight, 0.74) }
+                GradientStop { position: 0.52; color: Qt.alpha(theme.bgContent, 0.6) }
+                GradientStop { position: 1; color: Qt.alpha(theme.stageTop, 0.78) }
+            }
+        }
+        Rectangle {
+            anchors.fill: parent
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0; color: Qt.alpha(theme.bgContent, 0.48) }
+                GradientStop { position: 0.65; color: Qt.alpha(theme.bgContent, 0) }
             }
         }
     }
@@ -187,7 +197,7 @@ Item {
             maximumLineCount: 2
             elide: Text.ElideRight
             color: theme.text1
-            font.pixelSize: Math.round(Math.max(27, Math.min(46, stage.compositionWidth * 0.035)))
+            font.pixelSize: Math.round(Math.max(27, Math.min(42, stage.compositionWidth * 0.032)))
             font.family: stage.metadataFont
             font.contextFontMerging: true
             font.weight: Font.Bold
@@ -214,10 +224,22 @@ Item {
                 textFormat: Text.PlainText
                 elide: Text.ElideRight
                 color: theme.text2
-                font.pixelSize: 13
+                font.pixelSize: theme.body
                 font.weight: Font.Medium
                 font.family: stage.metadataFont
                 font.contextFontMerging: true
+            }
+            Label {
+                visible: lyrics.visible && stage.compositionWidth >= 720
+                text: theme.subtitleKind(stage.controller.subtitleLanguage) + " 字幕"
+                font.pixelSize: theme.caption
+                font.weight: Font.Medium
+                color: theme.text2
+                leftPadding: 8
+                rightPadding: 8
+                topPadding: 3
+                bottomPadding: 3
+                background: Rectangle { radius: height / 2; color: Qt.alpha(theme.bgContent, 0.45) }
             }
         }
 
@@ -235,16 +257,22 @@ Item {
                 clip: true
                 model: stage.controller.lyricRows
                 currentIndex: -1
-                topMargin: 0
-                bottomMargin: 0
-                preferredHighlightBegin: height * 0.34
+                topMargin: preferredHighlightBegin
+                bottomMargin: preferredHighlightBegin
+                preferredHighlightBegin: Math.max(0, (height - stage.lyricLineHeight - 16) / 2)
                 preferredHighlightEnd: preferredHighlightBegin + 1
                 highlightRangeMode: stage.browsingLyrics ? ListView.NoHighlightRange : ListView.ApplyRange
                 highlight: Item {}
-                highlightMoveDuration: stage.motionEnabled ? 380 : 0
+                highlightMoveDuration: stage.motionEnabled ? 300 : 0
                 highlightMoveVelocity: -1
                 layer.enabled: visible
-                layer.effect: MultiEffect { maskEnabled: true; maskSource: lyricMask }
+                layer.effect: MultiEffect {
+                    autoPaddingEnabled: false
+                    maskEnabled: true
+                    maskSource: lyricMask
+                    maskThresholdMin: 0.5
+                    maskSpreadAtMin: 1
+                }
                 WheelHandler {
                     blocking: false
                     onWheel: {
@@ -264,27 +292,34 @@ Item {
                     required property var modelData
                     readonly property string typeFamily: typeface.familyFor(modelData.text, stage.controller.subtitleLanguage)
                     readonly property bool current: index === stage.activeLine
-                    readonly property int distance: Math.abs(index - Math.max(0, stage.activeLine))
                     property real emphasis: current ? 1 : 0
-                    property real surroundingOpacity: stage.browsingLyrics ? 0.9 : Math.max(0.28, 0.82 - Math.max(0, distance - 1) * 0.14)
+                    property real surroundingOpacity: hover.hovered ? 0.9 : stage.browsingLyrics || stage.activeLine < 0 ? 0.76 : 0.46
                     width: lyrics.width
-                    height: Math.max(stage.lyricLineHeight, regular.implicitHeight, emphasized.implicitHeight) + 8
-                    Accessible.role: Accessible.StaticText
+                    height: Math.max(stage.lyricLineHeight, line.implicitHeight) + 16
+                    Accessible.role: Accessible.Button
                     Accessible.name: modelData.text
+                    Accessible.onPressAction: stage.seekToLyric(index)
+                    HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
+                    TapHandler { onTapped: stage.seekToLyric(row.index) }
                     Behavior on emphasis {
                         enabled: stage.motionEnabled
-                        NumberAnimation { duration: 220; easing.type: Easing.InOutQuad }
+                        NumberAnimation { duration: 280; easing.type: Easing.OutCubic }
                     }
                     Behavior on surroundingOpacity {
                         enabled: stage.motionEnabled
-                        NumberAnimation { duration: 220; easing.type: Easing.InOutQuad }
+                        NumberAnimation { duration: 280; easing.type: Easing.OutCubic }
                     }
 
-                    component LyricText: Text {
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.top: parent.top
-                        anchors.topMargin: 4
+                    Text {
+                        id: line
+                        // Keep wrapping fixed when the active line grows, including multi-line lyrics.
+                        width: Math.floor(row.width / 1.07)
+                        anchors.verticalCenter: parent.verticalCenter
+                        transformOrigin: Item.Left
+                        scale: 1 + 0.07 * row.emphasis
+                        opacity: row.surroundingOpacity + (1 - row.surroundingOpacity) * row.emphasis
+                        color: theme.text1
+                        font.weight: Font.DemiBold
                         text: row.modelData.text
                         textFormat: Text.PlainText
                         wrapMode: Text.Wrap
@@ -292,31 +327,11 @@ Item {
                         lineHeight: stage.lyricLineHeight
                         font.family: row.typeFamily
                         font.pixelSize: stage.lyricSize
-                        font.letterSpacing: 0
+                        font.letterSpacing: 0.1
                         font.contextFontMerging: true
                         // Distance-field glyphs stay sharp when the list is composited through its fade mask.
                         renderType: Text.QtRendering
                         Accessible.ignored: true
-                    }
-                    LyricText {
-                        id: regular
-                        color: theme.text2
-                        font.weight: Font.Normal
-                        opacity: row.surroundingOpacity * (1 - row.emphasis)
-                        // Keep the active glyphs native; restore crisp text for manual browsing.
-                        layer.enabled: !row.current && !stage.browsingLyrics && stage.activeLine >= 0
-                        layer.effect: MultiEffect {
-                            blurEnabled: true
-                            blurMax: 8
-                            blur: row.current ? 0 : Math.min(1, row.distance / 2)
-                        }
-                    }
-                    LyricText {
-                        id: emphasized
-                        color: theme.text1
-                        font.weight: Font.DemiBold
-                        // Switch the current line to the sharp layer immediately; no blurred cross-fade.
-                        opacity: row.current ? 1 : 0
                     }
                 }
             }
@@ -327,8 +342,8 @@ Item {
                 layer.enabled: true
                 gradient: Gradient {
                     GradientStop { position: 0; color: "transparent" }
-                    GradientStop { position: Math.min(0.1, 24 / Math.max(1, lyricMask.height)); color: "black" }
-                    GradientStop { position: 1 - Math.min(0.17, 64 / Math.max(1, lyricMask.height)); color: "black" }
+                    GradientStop { position: 0.14; color: "black" }
+                    GradientStop { position: 0.84; color: "black" }
                     GradientStop { position: 1; color: "transparent" }
                 }
             }
@@ -367,7 +382,7 @@ Item {
                 visible: lyrics.visible && stage.browsingLyrics && selectedIndex >= 0
                 text: "▶  " + theme.formatTime(selectedIndex >= 0 ? stage.controller.lyricRows[selectedIndex].ms : 0)
                 Accessible.name: "从这句歌词开始播放"
-                onClicked: stage.playFromLyric(selectedIndex)
+                onClicked: stage.seekToLyric(selectedIndex, true)
                 z: 4
             }
             MuseaButton {
@@ -383,18 +398,21 @@ Item {
     Rectangle {
         id: artwork
         anchors.top: parent.top
-        anchors.topMargin: stage.panelInset ? (stage.height - stage.footerHeight - width) * 0.34 : -width * 0.085
+        anchors.topMargin: (stage.height - stage.footerHeight - height) / 2
         anchors.right: parent.right
-        anchors.rightMargin: stage.panelInset ? stage.panelInset + 24 : -width * 0.16
-        width: Math.min(stage.height * 0.72, stage.compositionWidth * (stage.panelInset ? 0.41 : 0.495))
+        anchors.rightMargin: stage.panelInset + (stage.compositionWidth * 0.49 - width) / 2
+        width: Math.min((stage.height - stage.footerHeight) * 0.78, stage.compositionWidth * 0.415)
         height: width
         radius: width / 2
         border.width: 1
-        border.color: "#40ffffff"
+        border.color: "#66101418"
         gradient: Gradient {
-            GradientStop { position: 0; color: Qt.darker(theme.record, 2.25) }
-            GradientStop { position: 0.43; color: Qt.darker(theme.record, 4.2) }
-            GradientStop { position: 1; color: Qt.darker(theme.record, 2.9) }
+            orientation: Gradient.Horizontal
+            GradientStop { position: 0; color: "#141719" }
+            GradientStop { position: 0.24; color: "#35383b" }
+            GradientStop { position: 0.49; color: "#111315" }
+            GradientStop { position: 0.78; color: Qt.tint("#242629", Qt.alpha(theme.record, 0.22)) }
+            GradientStop { position: 1; color: "#101215" }
         }
         opacity: stage.coverInFlight ? 0 : 1 - stage.videoBlend
         layer.enabled: opacity > 0
@@ -405,39 +423,34 @@ Item {
             shadowVerticalOffset: 16
         }
         Repeater {
-            model: 24
+            model: 32
             Rectangle {
                 required property int index
                 anchors.centerIn: parent
-                width: artwork.width * (0.975 - index * 0.015)
+                width: artwork.width * (0.98 - index * 0.0087)
                 height: width
                 radius: width / 2
                 color: "transparent"
-                border.color: index % 4 === 0 ? "#26ffffff" : "#0effffff"
+                border.color: index % 6 === 0 ? "#24ffffff" : "#10ffffff"
             }
         }
-        Item {
+        Rectangle {
+            anchors.centerIn: parent
+            width: recordLabel.width + 10
+            height: width
+            radius: width / 2
+            color: "#121415"
+            border.color: "#40ffffff"
+        }
+        CoverArtwork {
             id: recordLabel
             anchors.centerIn: parent
-            width: parent.width * 0.62
+            width: parent.width * 0.67
             height: width
+            radius: width / 2
             rotation: stage.discAngle
-            Image {
-                anchors.fill: parent
-                source: stage.controller.cover
-                sourceSize.width: 500
-                asynchronous: true
-                fillMode: Image.PreserveAspectCrop
-                layer.enabled: true
-                layer.effect: MultiEffect { maskEnabled: true; maskSource: roundedMask }
-            }
-            Rectangle {
-                anchors.fill: parent
-                radius: width / 2
-                color: "transparent"
-                border.color: "#55ffffff"
-            }
-            Rectangle { id: roundedMask; anchors.fill: parent; radius: width / 2; visible: false; layer.enabled: true }
+            source: stage.controller.cover
+            decodeWidth: 800
         }
     }
 

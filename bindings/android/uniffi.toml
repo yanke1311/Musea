@@ -1,0 +1,4 @@
+# UniFFI 绑定生成配置（uniffi-bindgen generate --config bindings/android/uniffi.toml）。
+# Rust 侧的包名是 musea_android；Kotlin 侧用更自然的包名。
+[bindings.kotlin]
+package_name = "musea.core"

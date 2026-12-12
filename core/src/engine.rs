@@ -147,17 +147,27 @@ impl Engine {
         Ok(result)
     }
 
-    pub fn enqueue_video(&mut self, input: &str) -> Result<(QueueSnapshot, u64), Error> {
+    fn video_tracks(&self, input: &str) -> Result<Vec<Track>, Error> {
         let parsed = parse_input(input)?;
         let (meta, parts) = source::fetch_view(|p, q| self.get_json(p, q), &parsed.bvid)?;
         let selected = source::pick_part(&parts, parsed.part)?;
         self.remember_first_part(&parsed.bvid, &parts);
-        let first = self.session.queue().len();
         let tracks = if parsed.explicit_part {
             vec![Self::make_track(&parsed.bvid, &meta, selected, parts.len())]
         } else {
             parts.iter().map(|part| Self::make_track(&parsed.bvid, &meta, part, parts.len())).collect()
         };
+        Ok(tracks)
+    }
+
+    pub fn play_video(&mut self, input: &str) -> Result<(QueueSnapshot, PlaybackView), Error> {
+        let tracks = self.video_tracks(input)?;
+        self.enqueue_and_play(tracks)
+    }
+
+    pub fn enqueue_video(&mut self, input: &str) -> Result<(QueueSnapshot, u64), Error> {
+        let tracks = self.video_tracks(input)?;
+        let first = self.session.queue().len();
         let snapshot = self.enqueue(tracks)?;
         let entry_id = snapshot.queue[first].entry_id;
         Ok((snapshot, entry_id))
@@ -180,6 +190,7 @@ impl Engine {
             bvid: bvid.to_owned(),
             cid: part.cid,
             title: if total > 1 { format!("{} · {}", meta.title, part.name) } else { meta.title.clone() },
+            video_title: Some(meta.title.clone()),
             artist: meta.artist.clone(),
             cover: meta.cover.clone(),
         }
@@ -399,11 +410,11 @@ impl Engine {
             let playback = self.play(entry)?;
             return Ok((self.queue_snapshot()?, playback));
         }
-        self.enqueue_and_play_favorites(vec![track])
+        self.enqueue_and_play(vec![track])
     }
 
     pub fn play_all_favorites(&mut self) -> Result<(QueueSnapshot, PlaybackView), Error> {
-        self.enqueue_and_play_favorites(self.favorites()?)
+        self.enqueue_and_play(self.favorites()?)
     }
 
     fn resolve_playing_track(&mut self, entry_id: u64, track: Track) -> Result<Track, Error> {
@@ -433,7 +444,7 @@ impl Engine {
         Ok(row)
     }
 
-    fn enqueue_and_play_favorites(&mut self, tracks: Vec<Track>) -> Result<(QueueSnapshot, PlaybackView), Error> {
+    fn enqueue_and_play(&mut self, tracks: Vec<Track>) -> Result<(QueueSnapshot, PlaybackView), Error> {
         let mut next = self.session.clone();
         let added = next.enqueue(tracks);
         let intent = next.play_entry(added.first().ok_or(Error::NoData)?.entry_id)?;
@@ -481,14 +492,28 @@ mod tests {
     fn state_and_playback_view_are_consistent() {
         let mut s = Session::new();
         assert_eq!(s.playback().state, PlayState::Idle);
-        let items = s.enqueue(vec![Track { bvid: "BV1".into(), cid: 1, title: "t".into(), artist: "a".into(), cover: String::new() }]);
+        let items = s.enqueue(vec![Track { bvid: "BV1".into(), cid: 1, title: "t".into(), video_title: None, artist: "a".into(), cover: String::new() }]);
         let intent = s.play_entry(items[0].entry_id).unwrap();
         assert!(matches!(intent, Intent::Start { .. }));
         assert_eq!(s.playback().state, PlayState::Loading);
     }
 
     fn track(cid: u64) -> Track {
-        Track { bvid: "BV1na4y1V7so".into(), cid, title: format!("曲{cid}"), artist: "UP".into(), cover: String::new() }
+        Track { bvid: "BV1na4y1V7so".into(), cid, title: format!("曲{cid}"), video_title: None, artist: "UP".into(), cover: String::new() }
+    }
+
+    #[test]
+    fn enqueue_and_play_preserves_duplicate_identity_even_when_audio_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::new(dir.path()).unwrap();
+        engine.audio_fixture = Some(Err(Error::NoAudio));
+        let (queue, playback) = engine.enqueue_and_play(vec![track(1), track(1)]).unwrap();
+        assert_eq!(queue.duplicate_count, 1);
+        assert_eq!(playback.entry_id, Some(queue.queue[0].entry_id));
+        assert_eq!(playback.state, PlayState::Failed);
+        assert!(queue.has_next);
+        assert!(engine.remove(queue.queue[0].entry_id).unwrap().clear_current);
+        assert!(engine.playback().unwrap().track.is_none());
     }
 
     #[test]

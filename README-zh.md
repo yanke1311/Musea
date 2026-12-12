@@ -58,7 +58,7 @@
 - **Rust 核心（`core/`）**：B 站搜索与音源解析、loopback 媒体代理、播放会话状态机、队列与 SQLite 存储。无 Qt 依赖。
 - **C++ 适配层（`desktop/*.cpp`）**：Qt 对象／线程／模型与 Rust 核心之间的桥接，使用 `cxx` 生成绑定；独立 Worker 线程跑网络与数据库，不阻塞 GUI。
 - **Qt 6 / QML（`desktop/qml/`）**：窗口、界面与 Qt Multimedia 播放器。
-- **构建**：CMake + Cargo，用 Corrosion 把 Rust 静态库接入 CMake 目标。GitHub Actions 在三大原生平台上构建、测试并打包（`.github/workflows/release.yml`），各平台打包脚本见 `packaging/`。
+- **构建**：CMake + Cargo，用 Corrosion 把 Rust 静态库接入 CMake 目标。[发布工作流](.github/workflows/release.yml) 构建、测试并打包 Windows、macOS、Linux 和 Android。首次发布 Android 前请先配置[签名密钥](packaging/android/README.md)。
 
 ## 声明
 

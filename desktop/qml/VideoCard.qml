@@ -24,20 +24,10 @@ ItemDelegate {
             id: cover
             Layout.fillWidth: true
             Layout.preferredHeight: Math.round(width * 9 / 16)
-            Rectangle {
+            CoverArtwork {
                 anchors.fill: parent
-                radius: theme.radiusCover
-                color: theme.bgInset
-                clip: true
-                Image {
-                    anchors.fill: parent
-                    source: card.cardData.cover || ""
-                    sourceSize.width: 400
-                    asynchronous: true
-                    fillMode: Image.PreserveAspectCrop
-                    opacity: status === Image.Ready ? 1 : 0
-                    Behavior on opacity { NumberAnimation { duration: 150 } }
-                }
+                source: card.cardData.cover || ""
+                decodeWidth: 400
                 Label {
                     anchors.left: parent.left
                     anchors.bottom: parent.bottom
@@ -74,18 +64,19 @@ ItemDelegate {
 
         Column {
             Layout.fillWidth: true
-            spacing: 2
+            spacing: 4
             Label {
                 width: parent.width
                 text: card.cardData.title || ""
                 font.pixelSize: theme.body
+                font.weight: Font.Medium
                 elide: Text.ElideRight
                 color: theme.text1
             }
             Label {
                 width: parent.width
                 text: card.cardData.author || ""
-                font.pixelSize: 12
+                font.pixelSize: theme.caption
                 elide: Text.ElideRight
                 color: theme.text2
             }

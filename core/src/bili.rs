@@ -146,7 +146,11 @@ impl BiliSession {
 
     pub async fn restore_login(&mut self) -> Result<String, Error> {
         let Some(saved) = credentials::load()? else { return Ok(String::new()); };
-        let cookie = session_header(&saved).ok_or_else(|| Error::Storage("已保存的 B 站登录态无效，请重新扫码".into()))?;
+        self.restore_session(&saved).await
+    }
+
+    pub async fn restore_session(&mut self, saved: &str) -> Result<String, Error> {
+        let cookie = session_header(saved).ok_or_else(|| Error::Storage("已保存的 B 站登录态无效，请重新扫码".into()))?;
         let (name, face) = self.account_profile(&cookie).await?
             .ok_or_else(|| Error::Network("B 站登录已过期，请重新扫码".into()))?;
         self.cookie = Some(cookie);

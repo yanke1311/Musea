@@ -121,6 +121,30 @@ pub fn allowed_media(url: &Url) -> bool {
         })
 }
 
+/// Android can decode a standalone DASH video track alongside the existing audio clock.
+pub fn select_dash_video(data: &serde_json::Value) -> Result<Vec<Url>, Error> {
+    data["dash"]["video"].as_array().ok_or(Error::NoVideo)?
+        .iter()
+        .filter(|item| item["codecs"].as_str().is_some_and(|codec| codec.starts_with("avc1")))
+        .filter_map(|item| {
+            let height = item["height"].as_u64()?;
+            let primary = item["baseUrl"].as_str().or_else(|| item["base_url"].as_str());
+            let backups = item["backupUrl"].as_array().or_else(|| item["backup_url"].as_array());
+            // Prefer regular CDN hosts over peer nodes, retaining the latter as a last resort.
+            let mut urls: Vec<_> = primary.into_iter()
+                .chain(backups.into_iter().flatten().filter_map(|v| v.as_str()))
+                .filter_map(|raw| Url::parse(raw).ok())
+                .filter(allowed_media)
+                .collect();
+            urls.sort_by_key(|url| url.host_str().is_some_and(|host| host.contains("mcdn")));
+            urls.dedup();
+            (!urls.is_empty()).then_some((height.abs_diff(480), urls))
+        })
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, url)| url)
+        .ok_or(Error::NoVideo)
+}
+
 pub fn select_video(data: &serde_json::Value) -> Result<Url, Error> {
     let parts = data["durl"].as_array().ok_or(Error::NoVideo)?;
     // 只播放覆盖整个分 P 的 MP4；多段资源的单段时间轴无法跟随音频。
@@ -217,6 +241,18 @@ mod tests {
     fn maps_empty_and_error_audio() {
         assert_eq!(fetch_audio(|_, _| Ok(PLAY_EMPTY.into()), "BV1", 1), Err(Error::NoAudio));
         assert_eq!(fetch_audio(|_, _| Ok(PLAY_ERR.into()), "BV1", 1), Err(Error::Platform(-403, "访问权限不足".into())));
+    }
+
+    #[test]
+    fn dash_preview_uses_supported_track_on_allowed_host() {
+        let data = serde_json::json!({"dash":{"video":[
+            {"height":480,"codecs":"avc1","baseUrl":"https://invalid.test/a"},
+            {"height":480,"codecs":"av01","baseUrl":"https://cdn.bilivideo.com/b"},
+            {"height":360,"codecs":"avc1.4","base_url":"https://mcdn.bilivideo.com/a",
+                "backup_url":["https://invalid.test/b", "https://cdn.bilivideo.com/c"]}
+        ]}});
+        assert_eq!(select_dash_video(&data).unwrap()[0].path(), "/c");
+        assert!(select_dash_video(&serde_json::json!({})).is_err());
     }
 
     #[test]

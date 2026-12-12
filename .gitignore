@@ -1,5 +1,6 @@
 # 构建产物
 /target/
+/dist/
 /build*/
 /cmake-build-*/
 
@@ -26,3 +27,17 @@ qrc_*.cpp
 *.user.*
 # local UI study folders, not tracked
 *-ui-study/
+/.zcode/
+/.dsh-crew/
+/原型/
+
+# Android release signing material
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.keystore.base64
+*.jks.base64
+key.properties
+keystore.properties
+signing.properties

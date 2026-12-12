@@ -1,4 +1,4 @@
-name: Desktop release
+name: Musea release
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: desktop-release-${{ github.ref }}
+  group: musea-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -174,9 +174,66 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  build_android:
+    if: github.event_name != 'push' || !github.event.deleted
+    name: Build Android arm64 + x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      NDK_VERSION: 28.2.13676358
+      BUILD_TOOLS: 36.0.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK and NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-37.2" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/build-tools/$BUILD_TOOLS" >> "$GITHUB_PATH"
+      - name: Install Rust targets and UniFFI CLI
+        run: |
+          rustup toolchain install 1.94.1 --profile minimal --target aarch64-linux-android,x86_64-linux-android
+          rustup override set 1.94.1
+          cargo install cargo-ndk --version 4.1.2 --locked
+          cargo install uniffi --version 0.33.0 --locked --features cli --bin uniffi-bindgen
+      - name: Build and test Android
+        working-directory: android
+        run: bash gradlew --no-daemon :app:test :app:lint :app:assembleDebug :app:assembleRelease :app:assembleDebugAndroidTest
+      - name: Verify release APK and version
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: bash packaging/android/verify.sh android/app/build/outputs/apk/release/app-release-unsigned.apk
+      - name: Sign tagged APK
+        if: github.event_name == 'push'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: bash packaging/android/sign.sh
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: release-android
+          path: dist/Musea-*-android.apk
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          overwrite: true
+
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
-    needs: [build_windows, build_unix]
+    needs: [build_windows, build_unix, build_android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -186,7 +243,7 @@ jobs:
           pattern: release-*
           merge-multiple: true
           path: dist
-      - name: Publish the complete desktop release
+      - name: Publish the complete release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -198,6 +255,7 @@ jobs:
             "$prefix-linux-x64.tar.gz"
             "$prefix-macos-arm64.dmg"
             "$prefix-macos-x64.dmg"
+            "$prefix-android.apk"
           )
           for asset in "${assets[@]}"; do
             test -s "$asset"

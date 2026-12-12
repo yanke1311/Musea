@@ -20,7 +20,7 @@ Item {
         anchors.margins: 6
         anchors.topMargin: side.windowInset ? side.windowInset + 4 : 6
         radius: theme.radiusLg
-        color: theme.bgInset
+        color: theme.surfaceSoft
     }
 
     ColumnLayout {
@@ -30,6 +30,29 @@ Item {
         anchors.leftMargin: 16
         anchors.rightMargin: 16
         spacing: 6
+
+        RowLayout {
+            Layout.leftMargin: 7
+            Layout.preferredHeight: 48
+            Layout.bottomMargin: 6
+            visible: side.height > 540
+            spacing: 7
+            Image {
+                source: Qt.resolvedUrl(".").toString().startsWith("qrc:") ? "qrc:/musea/icons/musea.png" : "../icons/musea.png"
+                Layout.preferredWidth: 36
+                Layout.preferredHeight: 36
+                sourceSize: Qt.size(96, 96)
+                mipmap: true
+            }
+            Label {
+                text: "Musea"
+                font.family: Qt.platform.os === "windows" ? "Georgia" : "serif"
+                font.pixelSize: 23
+                font.weight: Font.Bold
+                font.letterSpacing: -0.6
+                color: theme.text1
+            }
+        }
 
         NavItem { labelText: "首页"; symbol: "home"; isActive: side.page === "home"; onClicked: side.navigate("home") }
         NavItem { labelText: "搜索"; symbol: "search"; isActive: side.page === "search"; onClicked: side.navigate("search") }
@@ -103,7 +126,7 @@ Item {
                         text: model.name
                         elide: Text.ElideRight
                         color: theme.text1
-                        font.pixelSize: 13
+                        font.pixelSize: theme.body
                     }
                     Label {
                         text: model.count

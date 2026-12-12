@@ -101,6 +101,9 @@ async fn proxy_media(
     let mut request = router.client.request(method, url).header(http::header::REFERER, router.referer.clone());
     if let Some(range) = headers.get(http::header::RANGE) {
         request = request.header(http::header::RANGE, range);
+    } else if video {
+        // Media3 omits Range for the initial read. Request a seekable response from the video CDN.
+        request = request.header(http::header::RANGE, "bytes=0-");
     }
     let upstream = request.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
     if !is_acceptable_upstream(upstream.status()) {

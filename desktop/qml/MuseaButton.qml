@@ -8,7 +8,7 @@ Button {
     Theme { id: theme }
     implicitHeight: 36
     horizontalPadding: 15
-    font.pixelSize: 13
+    font.pixelSize: Math.round(13 * theme.fontScale)
     font.weight: Font.Medium
     contentItem: Label {
         text: action.text
@@ -25,7 +25,7 @@ Button {
             if (!action.enabled) return theme.bgInset
             if (action.emphasis === "primary") return action.down || action.hovered ? theme.accentHover : theme.accent
             if (action.emphasis === "danger") return action.down || action.hovered ? "#f6d8d4" : "#fbe7e4"
-            return action.down || action.hovered ? theme.bgHover : action.emphasis === "quiet" ? "transparent" : theme.bgInset
+            return action.down || action.hovered ? theme.bgHover : action.emphasis === "quiet" ? "transparent" : theme.surfaceSoft
         }
         border.color: theme.accentDeep
         border.width: action.visualFocus ? 1 : 0

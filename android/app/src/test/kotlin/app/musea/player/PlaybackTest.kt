@@ -1,0 +1,40 @@
+package app.musea.player
+
+import app.musea.player.playback.NowPlaying
+import app.musea.player.playback.updated
+import app.musea.player.ui.player.activeAt
+import musea.core.*
+import org.junit.Assert.*
+import org.junit.Test
+
+class PlaybackTest {
+    private val track = Track("BV1", 5, "合集 · 晚风", "合集", "UP", "")
+    private val first = Playback(PlayState.PLAYING, 1, 2, track, "", "", 0, 0, false, true, false)
+
+    @Test fun duplicateKeepsFavoriteButChangesQueueIdentity() {
+        val now = NowPlaying().updated(first).copy(favorite = true)
+        val next = now.updated(first.copy(entryId = 7))
+        assertEquals(7L, next.track?.entryId)
+        assertEquals("晚风", next.track?.name)
+        assertTrue(next.favorite)
+    }
+
+    @Test fun removingCurrentClearsTrackAndFavorite() {
+        val now = NowPlaying().updated(first).copy(favorite = true)
+        val idle = now.updated(first.copy(state = PlayState.IDLE, entryId = null, track = null))
+        assertNull(idle.track)
+        assertFalse(idle.favorite)
+    }
+
+    @Test fun differentPartResetsFavoriteAndPosition() {
+        val next = NowPlaying().updated(first).copy(favorite = true, partIndex = 1)
+            .updated(first.copy(track = track.copy(cid = 6)))
+        assertFalse(next.favorite)
+        assertNull(next.partIndex)
+    }
+
+    @Test fun subtitlesRespectGapsAndBoundaries() {
+        val lines = listOf(Caption(10, 20, "A"), Caption(30, 40, "B"))
+        assertEquals(listOf(-1, 0, -1, 1, -1), listOf(0L, 10L, 20L, 30L, 40L).map(lines::activeAt))
+    }
+}

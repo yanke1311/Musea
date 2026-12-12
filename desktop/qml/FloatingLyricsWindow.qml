@@ -24,7 +24,8 @@ Window {
 
     Rectangle {
         anchors.fill: parent
-        radius: 15
+        radius: theme.radiusCard
+        border.color: Qt.alpha(theme.bgContent, 0.16)
         color: Qt.alpha(theme.text1, 0.9)
         DragHandler {
             target: null
@@ -50,7 +51,8 @@ Window {
                 renderType: Qt.platform.os === "osx" ? Text.NativeRendering : Text.QtRendering
                 font.family: floating.typography.familyFor(text, isLyric ? floating.subtitleLanguage : "")
                 font.pixelSize: isLyric ? floating.lyricSize : 14
-                font.weight: Font.DemiBold
+                font.weight: isLyric ? Font.Bold : Font.Medium
+                font.letterSpacing: 0.1
                 font.contextFontMerging: true
                 Behavior on text {
                     enabled: floating.visible && floating.motionEnabled
@@ -58,7 +60,7 @@ Window {
                         id: lineTransition
                         NumberAnimation { target: caption; property: "opacity"; to: 0; duration: 75; easing.type: Easing.InQuad }
                         PropertyAction {}
-                        NumberAnimation { target: caption; property: "opacity"; to: 1; duration: 145; easing.type: Easing.OutQuad }
+                        NumberAnimation { target: caption; property: "opacity"; to: 1; duration: 205; easing.type: Easing.OutQuad }
                     }
                 }
             }

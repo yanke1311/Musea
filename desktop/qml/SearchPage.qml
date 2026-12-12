@@ -146,14 +146,14 @@ Item {
                 required property var modelData
                 x: 18
                 width: results.width - 36
-                height: 64
+                height: theme.compactDensity ? 60 : 68
                 leftPadding: 12
                 rightPadding: 12
                 enabled: !searchPage.controller.busy
                 Accessible.name: "播放 " + modelData.title
                 onClicked: searchPage.controller.playResult(modelData.bvid)
                 background: Rectangle {
-                    radius: 8
+                    radius: theme.radiusCover
                     color: row.pressed ? theme.bgPressed : row.hovered || more.opened ? theme.bgHover : "transparent"
                     border.width: row.visualFocus ? 1 : 0
                     border.color: theme.accentDeep
@@ -163,7 +163,7 @@ Item {
                     CoverArtwork {
                         Layout.preferredWidth: 80
                         Layout.preferredHeight: 45
-                        radius: 7
+                        radius: theme.radiusCover
                         source: row.modelData.cover || ""
                         decodeWidth: 160
                         Rectangle {
@@ -182,6 +182,7 @@ Item {
                         Label {
                             Layout.fillWidth: true
                             text: row.modelData.title
+                            font.weight: Font.Medium
                             font.pixelSize: theme.body
                             elide: Text.ElideRight
                             color: theme.text1
@@ -199,7 +200,7 @@ Item {
                             textFormat: Text.PlainText
                         }
                     }
-                    Label { text: row.modelData.duration; textFormat: Text.PlainText; color: theme.text2; font.pixelSize: theme.caption }
+                    Label { text: row.modelData.duration; font.family: theme.numericFont; textFormat: Text.PlainText; color: theme.text2; font.pixelSize: theme.caption }
                     ToolButton {
                         id: actions
                         objectName: "searchRowActions"

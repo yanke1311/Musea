@@ -59,11 +59,25 @@ fn preferred_track(data: &Value) -> Option<(Url, &str)> {
     }).min_by_key(|(rank, _, _)| *rank).map(|(_, url, language)| (url, language))
 }
 
+// Only remove paired music markers. Standalone cues and punctuation carry meaning.
+fn caption_text(raw: &str) -> &str {
+    let text = raw.trim();
+    let mut inner = text;
+    while let Some(note @ ('♩' | '♪' | '♫' | '♬' | '🎵' | '🎶')) = inner.chars().next() {
+        let rest = inner[note.len_utf8()..].trim_start_matches('\u{fe0f}');
+        let Some(body) = rest.trim_end_matches('\u{fe0f}').strip_suffix(note) else {
+            break;
+        };
+        inner = body.trim();
+    }
+    if inner.is_empty() { text } else { inner }
+}
+
 fn parse_cues(body: &Value) -> Vec<ffi::LyricLine> {
     let mut lines: Vec<_> = body["body"].as_array().into_iter().flatten().filter_map(|row| {
         let start = row["from"].as_f64()?;
         let end = row["to"].as_f64()?;
-        let text = row["content"].as_str()?.trim();
+        let text = caption_text(row["content"].as_str()?);
         ((0.0..=31_536_000.0).contains(&start) && (start..=31_536_000.0).contains(&end)
             && end > start && !text.is_empty()).then(|| ffi::LyricLine {
                 ms: (start * 1000.0).round() as u64,
@@ -87,6 +101,18 @@ mod tests {
         let (url, language) = super::preferred_track(&data).unwrap();
         assert_eq!(language, "ai-ja");
         assert_eq!(url.path(), "/ai.json");
+    }
+
+    #[test]
+    fn removes_only_paired_music_markers() {
+        for (input, expected) in [
+            (" ♪ 后来 ♪ ", "后来"), ("♫♫ 歌词 ♫♫", "歌词"),
+            ("🎶️ 《后来》 🎶️", "《后来》"), ("前♪后", "前♪后"),
+            ("♪ ♪", "♪ ♪"), ("♪ 开头", "♪ 开头"), ("（和声）", "（和声）"),
+            ("[间奏]", "[间奏]"), ("♪ 歌词 ♫", "♪ 歌词 ♫"),
+        ] {
+            assert_eq!(super::caption_text(input), expected);
+        }
     }
 
     #[test]

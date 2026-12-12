@@ -80,6 +80,8 @@ Item {
         function playResult(bvid) { searchPlays.push(bvid) }
         function enqueueVideo(bvid) { searchEnqueues.push(bvid) }
         function seek(position) { seekRequests.push(position) }
+        property int playRequests: 0
+        function togglePlay() { playRequests++ }
         property QtObject media: QtObject {
             property real position: 15000
             property real duration: 60000
@@ -388,7 +390,7 @@ Item {
             tryCompare(lyrics, "currentIndex", 2)
             playerStub.media.position = 12600
             tryCompare(lyrics, "currentIndex", 12)
-            compare(lyrics.preferredHighlightBegin, lyrics.height * 0.34)
+            compare(lyrics.preferredHighlightBegin, (lyrics.height - stage.lyricLineHeight - 16) / 2)
             tryVerify(() => Math.abs(lyrics.currentItem.y - lyrics.contentY - lyrics.preferredHighlightBegin) < 5)
             mouseWheel(lyrics, lyrics.width / 2, lyrics.height / 2, 0, -120)
             tryCompare(stage, "browsingLyrics", true)
@@ -400,11 +402,36 @@ Item {
             stage.lyricsVisible = true
         }
 
+        function test_lyricTapSeeksWithOffset() {
+            const lyrics = findChild(stage, "lyricsView")
+            const offset = Musea.ThemePalette.lyricOffsetMs
+            try {
+                Musea.ThemePalette.lyricOffsetMs = 350
+                playerStub.lyricRows = [{ms: 1000, text: "起句"}, {ms: 4000, text: "下一句"}]
+                playerStub.media.position = 1500
+                playerStub.seekRequests = []
+                playerStub.playRequests = 0
+                stage.followCurrentLine()
+                tryVerify(() => !!lyrics.itemAtIndex(1))
+                const next = lyrics.itemAtIndex(1)
+                mouseClick(next, 20, next.height / 2)
+                compare(playerStub.seekRequests, [4350])
+                compare(playerStub.playRequests, 0)
+                stage.seekToLyric(0, true)
+                compare(playerStub.seekRequests, [4350, 1350])
+                compare(playerStub.playRequests, 1)
+            } finally {
+                Musea.ThemePalette.lyricOffsetMs = offset
+            }
+        }
+
         function test_subtitleStopsAtCueEnd() {
             playerStub.lyricRows = [{ms: 1000, endMs: 2000, text: "歌词"}]
             playerStub.media.position = 1500
             compare(stage.activeLine, 0)
+            compare(stage.activeText, "歌词")
             playerStub.media.position = 2000
+            compare(stage.activeText, "")
             compare(stage.activeLine, -1)
         }
 
@@ -468,12 +495,21 @@ Item {
             tryCompare(first, "emphasis", 1)
             compare(first.typeFamily, japanese)
             const originalHeight = first.height
+            const line = first.children.find(child => child.text === first.modelData.text)
+            verify(line !== undefined)
+            const wrappedLines = line.lineCount
+            verify(wrappedLines > 1)
+            verify(line.scale > 1 && line.width * line.scale <= first.width + 0.5)
+            compare(line.opacity, 1)
 
             playerStub.media.position = 2500
             tryVerify(() => first.emphasis > 0 && first.emphasis < 1)
             compare(first.height, originalHeight)
             tryCompare(first, "emphasis", 0)
             compare(first.height, originalHeight)
+            compare(line.lineCount, wrappedLines)
+            compare(line.scale, 1)
+            verify(line.opacity > 0 && line.opacity < 1)
 
             stage.motionEnabled = false
             playerStub.media.position = 1000

@@ -84,6 +84,8 @@ Item {
             leftPadding: 39
             rightPadding: clearSearch.visible ? 33 : 12
             verticalAlignment: Text.AlignVCenter
+            font.pixelSize: theme.body
+            color: theme.text1
             placeholderText: "搜索音乐"
             placeholderTextColor: theme.text2
             maximumLength: 100
@@ -100,9 +102,9 @@ Item {
                     name: "search"
                     color: theme.text2
                 }
-                color: searchField.activeFocus ? theme.bgContent : theme.bgInset
-                border.color: searchField.activeFocus ? theme.accentDeep : "transparent"
-                border.width: searchField.activeFocus ? 1 : 0
+                color: searchField.activeFocus ? theme.bgContent : theme.surfaceSoft
+                border.color: searchField.activeFocus ? theme.accentDeep : theme.divider
+                border.width: 1
             }
             ToolButton {
                 id: clearSearch

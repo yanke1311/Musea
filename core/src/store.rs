@@ -224,6 +224,7 @@ impl Store {
                     bvid: bvid.clone(),
                     cid,
                     title: title.unwrap_or_else(|| format!("本地曲目 {bvid}")),
+                    video_title: None,
                     artist: artist.unwrap_or_default(),
                     cover: cover.unwrap_or_default(),
                 })
@@ -308,6 +309,7 @@ impl Store {
                 bvid: r.get(0)?,
                 cid: r.get::<_, i64>(1)? as u64,
                 title: r.get(2)?,
+                video_title: None,
                 artist: r.get(3)?,
                 cover: r.get(4)?,
             }))
@@ -357,6 +359,7 @@ impl Store {
                 bvid: r.get(0)?,
                 cid: r.get::<_, i64>(1)? as u64,
                 title: r.get(2)?,
+                video_title: None,
                 artist: r.get(3)?,
                 cover: r.get(4)?,
             }))
@@ -410,7 +413,7 @@ mod tests {
     use super::*;
 
     fn track(n: u64) -> Track {
-        Track { bvid: format!("BV{n:010}"), cid: n, title: format!("曲{n}"), artist: "UP".into(), cover: "https://img/cover.jpg".into() }
+        Track { bvid: format!("BV{n:010}"), cid: n, title: format!("曲{n}"), video_title: None, artist: "UP".into(), cover: "https://img/cover.jpg".into() }
     }
     fn item(n: u64) -> QueueItem { QueueItem { entry_id: n, track: track(n) } }
 

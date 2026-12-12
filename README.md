@@ -56,7 +56,7 @@ The features below describe the current source, not necessarily the downloadable
 - **Rust core (`core/`):** Bilibili search and audio resolution, a local media proxy, playback state, queues, and SQLite storage. No Qt dependency.
 - **C++ bridge (`desktop/*.cpp`):** Qt objects, threads, and models connect to Rust through `cxx`. Network and database work run off the UI thread.
 - **Qt 6 / QML (`desktop/qml/`):** Windows, interface, and playback through Qt Multimedia.
-- **Build:** CMake and Cargo, with Corrosion linking the Rust library. The [release workflow](.github/workflows/release.yml) builds, tests, and packages on all three platforms. See [packaging scripts](packaging/) for the platform details.
+- **Build:** CMake and Cargo, with Corrosion linking the Rust library. The [release workflow](.github/workflows/release.yml) builds, tests, and packages Windows, macOS, Linux, and Android. Configure [Android signing](packaging/android/README.md) before the first tagged Android release.
 
 ## Notes
 

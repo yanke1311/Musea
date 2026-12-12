@@ -24,20 +24,20 @@ ItemDelegate {
                 anchors.centerIn: parent
                 width: 17
                 height: 17
-                color: nav.isActive ? theme.accentInk : theme.text2
+                color: nav.isActive ? theme.accentDeep : theme.text2
             }
         }
         Label {
             text: nav.labelText
             font.pixelSize: theme.body
-            font.weight: nav.isActive ? Font.Medium : Font.Normal
-            color: nav.isActive ? theme.accentInk : theme.text1
+            font.weight: nav.isActive ? Font.DemiBold : Font.Normal
+            color: nav.isActive ? theme.accentDeep : theme.text1
             Layout.fillWidth: true
         }
     }
     background: Rectangle {
-        radius: height / 2
-        color: nav.isActive ? theme.accent : (nav.hovered ? theme.bgHover : "transparent")
+        radius: theme.radiusCover
+        color: nav.down ? theme.bgPressed : nav.isActive ? theme.accentSoft : nav.hovered ? theme.bgHover : "transparent"
         border.width: nav.visualFocus ? 1 : 0
         border.color: theme.accentDeep
     }
