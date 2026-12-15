@@ -12,8 +12,7 @@
 #include <QElapsedTimer>
 #include <QDeadlineTimer>
 #include <QDir>
-#include <QFile>
-#include <QFileInfo>
+#include <QTemporaryFile>
 #include <QGuiApplication>
 #include <QHash>
 #include <QIcon>
@@ -29,6 +28,7 @@
 #include <QSet>
 #include <QStandardPaths>
 #include <QString>
+#include <QSettings>
 #include <QThread>
 #include <QTimer>
 #include <QUrl>
@@ -40,6 +40,11 @@
 #include <functional>
 #include <memory>
 #include <optional>
+
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#include <shlobj.h>
+#endif
 
 #ifdef Q_OS_MACOS
 void integrateMacTitleBar(QWindow& window);
@@ -106,6 +111,19 @@ struct QueueResult {
 Q_DECLARE_METATYPE(QueueResult)
 
 namespace {
+
+#ifdef Q_OS_WIN
+// Qt 的标准目录会随进程完整性级别改变。固定使用当前用户的 Local，禁止静默切换库。
+QString windowsConfigDir() {
+    PWSTR path = nullptr;
+    const auto status = SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY | KF_FLAG_NO_PACKAGE_REDIRECTION,
+                                              nullptr, &path);
+    const auto root = SUCCEEDED(status) ? QString::fromWCharArray(path) : QString();
+    CoTaskMemFree(path);
+    return root.isEmpty() ? QString() : QDir(root).filePath(QStringLiteral("Musea"));
+}
+
+#endif
 
 QList<Row> toRows(const rust::Vec<musea::QueueItem>& items) {
     QList<Row> rows;
@@ -324,7 +342,7 @@ private:
 class RustWorker final : public QObject {
     Q_OBJECT
 public:
-    RustWorker(QString dataDir)
+    explicit RustWorker(QString dataDir)
         : dataDir_(std::move(dataDir)) {}
 
 public slots:
@@ -688,8 +706,8 @@ class Controller final : public QObject {
     Q_PROPERTY(bool canSetPlayOrder READ canSetPlayOrder NOTIFY playOrderChanged)
 
 public:
-    Controller(RustWorker* worker, SearchWorker* search, SearchWorker* artistWorker, const QString& cacheDir)
-        : cache_(cacheDir), listeningLetters_(cache_), worker_(worker) {
+    Controller(RustWorker* worker, SearchWorker* search, SearchWorker* artistWorker, const QString& cacheDir, const QString& configDir)
+        : history_(QDir(configDir).filePath("home.ini"), QSettings::IniFormat), cache_(cacheDir), listeningLetters_(cache_), worker_(worker) {
         output_.setVolume(0.7f);
         progressClock_.start();
         resetPlayer(0);
@@ -712,6 +730,7 @@ public:
         }
         const auto related = cache_.loadSection(QStringLiteral("related"));
         relatedRows_ = related.rows;
+        cachedRelatedSeed_ = related.seed;
         if (!relatedRows_.isEmpty()) relatedTitle_ = related.title;
 
         // 找艺人初始数据：内置精选池兜底；最近一次成功的在线合并结果优先（跨启动缓存）
@@ -914,12 +933,18 @@ public:
         connect(worker, &RustWorker::favoritesReady, this, [this](const QVariantList& rows, const QString& error) {
             if (!error.isEmpty()) { setMessage(error); return; }
             favoriteRows_ = rows;
+            history_.setValue("lastFavorite", rows.isEmpty() ? QString() : rows.last().toMap().value("bvid").toString());
             favoriteIds_.clear();
             for (const auto& row : rows) {
                 const auto track = row.toMap();
                 favoriteIds_.append(track.value(QStringLiteral("bvid")).toString() + u':' + track.value(QStringLiteral("cid")).toString());
             }
             emit favoritesChanged();
+            if (currentBvid_.isEmpty() && !rows.isEmpty()) {
+                const auto newest = rows.last().toMap();
+                const auto seed = newest.value("bvid").toString();
+                if (seed != relatedSeed_) requestRelated(seed, newest.value("title").toString());
+            }
             if (!artistRefreshed_) {
                 artistRefreshed_ = true;
                 QStringList seeds;
@@ -963,6 +988,53 @@ public:
     QObject* listeningLetters() { return &listeningLetters_; }
 
     QVariantList bundledPicks() const { return toVideoRows(musea::starter_picks()); }
+
+    Q_INVOKABLE QVariantMap homeBatch(const QVariantList& current) {
+        auto recent = history_.value("recent").toStringList();
+        auto heroes = history_.value("heroes").toStringList();
+        rust::Vec<musea::HomeCandidate> candidates;
+        QHash<QString, QVariant> byId;
+        QSet<QString> bundled;
+        const auto starters = bundledPicks();
+        for (const auto& value : starters) bundled.insert(value.toMap().value("bvid").toString());
+        const auto append = [&](const QVariantList& rows, bool personal) {
+            for (const auto& value : rows) {
+                const auto row = value.toMap();
+                const auto id = row.value("bvid").toString();
+                if (byId.contains(id)) continue;
+                byId.insert(id, value);
+                candidates.push_back(musea::HomeCandidate{
+                    rust::String(id.toStdString()), rust::String(row.value("title").toString().toStdString()),
+                    bundled.contains(id), personal});
+            }
+        };
+        if (!cachedRelatedSeed_.isEmpty() && (cachedRelatedSeed_ == currentBvid_
+            || cachedRelatedSeed_ == history_.value("lastPlayed").toString()
+            || cachedRelatedSeed_ == history_.value("lastFavorite").toString()))
+            append(relatedRows_, true);
+        append(discoveryRows_, false);
+        append(starters, false);
+        append(current, false);
+        const auto strings = [](const QStringList& ids) {
+            rust::Vec<rust::String> result;
+            for (const auto& id : ids) result.push_back(rust::String(id.toStdString()));
+            return result;
+        };
+        QStringList previous;
+        for (const auto& row : current) previous.append(row.toMap().value("bvid").toString());
+        QVariantList result;
+        const auto batch = musea::home_batch(std::move(candidates), strings(recent), strings(heroes), strings(previous));
+        const auto toList = [](const rust::Vec<rust::String>& ids) {
+            QStringList list;
+            for (const auto& id : ids) list.append(qstr(id));
+            return list;
+        };
+        recent = toList(batch.recent);
+        history_.setValue("recent", recent);
+        history_.setValue("heroes", toList(batch.heroes));
+        for (const auto& id : batch.ids) result.append(byId.value(qstr(id)));
+        return {{"rows", result}, {"recent", recent}};
+    }
 
     Q_INVOKABLE void refreshDiscovery() {
         if (discoveryBusy_) return;
@@ -1401,6 +1473,7 @@ private:
                 return;
             }
             relatedBusy_ = false;
+            cachedRelatedSeed_ = seed;
             relatedRows_ = rows;
             relatedTitle_ = relatedPendingTitle_;
             const auto title = relatedTitle_;
@@ -1418,8 +1491,13 @@ private:
         const bool valid = error.isEmpty() && !rows.isEmpty();
         if (!relatedBusy_) {
             const auto featured = (valid ? rows : discoveryRows_).value(0).toMap();
-            if (currentBvid_.isEmpty()) requestRelated(featured.value("bvid").toString(), featured.value("title").toString());
-            else requestRelated(currentBvid_, title_);
+            if (!currentBvid_.isEmpty()) requestRelated(currentBvid_, title_);
+            else if (!favoriteRows_.isEmpty()) {
+                const auto favorite = favoriteRows_.last().toMap();
+                requestRelated(favorite.value("bvid").toString(), favorite.value("title").toString());
+            } else if (history_.contains("lastPlayed")) {
+                requestRelated(history_.value("lastPlayed").toString(), history_.value("lastTitle").toString());
+            } else requestRelated(featured.value("bvid").toString(), featured.value("title").toString());
         }
         if (!valid) {
             discoveryBusy_ = false;
@@ -1449,10 +1527,10 @@ private:
             }
         };
         // Leave room for the bundled catalogue while retaining discoveries across refreshes.
-        append(rows, false, 20);
-        append(discoveryRows_, false, 20);
-        append(discoveryRows_, true, 32);
-        append(starters, true, 32);
+        append(rows, false, 48);
+        append(discoveryRows_, false, 48);
+        append(discoveryRows_, true, 60);
+        append(starters, true, 60);
         discoveryRows_ = merged;
         hasRefreshedPicks_ = true;
         discoveryError_.clear();
@@ -1545,8 +1623,12 @@ private:
         emit displayChanged();
         markPlaybackRestored();
 
-        if (info.state == QStringLiteral("playing") && !info.bvid.isEmpty() && relatedSeed_ != info.bvid) {
-            requestRelated(info.bvid, info.title);
+        if (info.state == QStringLiteral("playing") && !info.bvid.isEmpty()) {
+            if (history_.value("lastPlayed").toString() != info.bvid) {
+                history_.setValue("lastPlayed", info.bvid);
+                history_.setValue("lastTitle", info.title);
+            }
+            if (relatedSeed_ != info.bvid) requestRelated(info.bvid, info.title);
         }
 
         if (!info.source.isEmpty()) {
@@ -1593,6 +1675,8 @@ private:
     QVariantList discoveryRows_ = toVideoRows(musea::starter_picks());
     QVariantList relatedRows_;
     bool hasRefreshedPicks_ = false;
+    QSettings history_;
+    QString cachedRelatedSeed_;
     QString discoveryError_, relatedSeed_, relatedTitle_, relatedPendingTitle_;
     quint64 relatedRequest_ = 0;
     bool relatedBusy_ = false;
@@ -1653,8 +1737,21 @@ int main(int argc, char** argv) {
 #endif
     QQuickStyle::setStyle(QStringLiteral("Basic"));
 
-    const QString dataDir = QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)).filePath("data");
+#ifdef Q_OS_WIN
+    const auto configDir = windowsConfigDir();
+    QTemporaryFile probe(QDir(configDir).filePath(".write-test-XXXXXX"));
+    if (configDir.isEmpty() || !QDir().mkpath(configDir) || !probe.open()) {
+        MessageBoxW(nullptr, L"无法写入幕声数据目录，请检查当前用户的目录权限。", L"Musea", MB_ICONERROR);
+        return 1;
+    }
+    probe.remove();
+    const auto dataDir = QDir(configDir).filePath("data");
+    const QDir cacheRoot(QDir(configDir).filePath("cache"));
+#else
+    const auto configDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    const auto dataDir = QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)).filePath("data");
     const QDir cacheRoot(QStandardPaths::writableLocation(QStandardPaths::CacheLocation));
+#endif
     const QString cacheDir = cacheRoot.filePath("startup-v1");
     // Worker 与线程放堆上：关闭时若取源请求仍在进行（最长 15s），选择放弃等待并
     // 泄漏这两个对象让 OS 回收，而不是阻塞退出或销毁运行中的线程。
@@ -1678,10 +1775,11 @@ int main(int argc, char** argv) {
     artistWorker->moveToThread(artistThread);
     QObject::connect(artistThread, &QThread::finished, artistWorker, &QObject::deleteLater);
     artistThread->start();
-    Controller controller(worker, search, artistWorker, cacheDir);
+    Controller controller(worker, search, artistWorker, cacheDir, configDir);
     QMetaObject::invokeMethod(worker, "initialize", Qt::QueuedConnection);
 
-    QVariantMap initialProperties{{QStringLiteral("player"), QVariant::fromValue(&controller)}};
+    QVariantMap initialProperties{{QStringLiteral("player"), QVariant::fromValue(&controller)},
+                                  {QStringLiteral("configDir"), QUrl::fromLocalFile(configDir)}};
     UpdateChecker updateChecker(app.applicationVersion());
     initialProperties.insert(QStringLiteral("updates"), QVariant::fromValue(static_cast<QObject*>(&updateChecker)));
     QQmlApplicationEngine engine;

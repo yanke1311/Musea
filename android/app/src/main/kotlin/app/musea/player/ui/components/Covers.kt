@@ -50,7 +50,7 @@ fun Cover(
         base = with(shared) {
             base.sharedElementWithCallerManagedVisibility(
                 state, visible,
-                boundsTransform = { _, _ -> androidx.compose.animation.core.tween(340) },
+                boundsTransform = { _, _ -> androidx.compose.animation.core.tween(app.musea.player.ui.player.CoverDuration) },
                 clipInOverlayDuringTransition = OverlayClip(RectangleShape),
             )
         }

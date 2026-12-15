@@ -8,6 +8,7 @@ import QtCore as Core
 ApplicationWindow {
     id: root
     required property QtObject player
+    required property url configDir
     property QtObject updates: null
     visible: player.playbackRestored
     flags: Qt.platform.os === "osx" ? Qt.Window | Qt.ExpandedClientAreaHint | Qt.NoTitleBarBackgroundHint
@@ -51,7 +52,7 @@ ApplicationWindow {
     property real reveal: 0
     Core.Settings {
         id: preferences
-        location: Core.StandardPaths.writableLocation(Core.StandardPaths.AppConfigLocation).toString() + "/appearance.ini"
+        location: root.configDir.toString() + "/appearance.ini"
         property bool lyricsVisible: true
         property bool aiEnabled: false
         property bool reduceMotion: false
@@ -68,7 +69,7 @@ ApplicationWindow {
     }
     Core.Settings {
         id: searchPreferences
-        location: Core.StandardPaths.writableLocation(Core.StandardPaths.AppConfigLocation).toString() + "/search.ini"
+        location: root.configDir.toString() + "/search.ini"
         property string recentSearchesJson: "[]"
         readonly property var recentSearches: {
             try {

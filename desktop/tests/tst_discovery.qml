@@ -31,6 +31,11 @@ TestCase {
             }))
             property var relatedRows: []
             property var bundledPicks: []
+            function homeBatch(current) {
+                const rows = discoveryRows.concat(bundledPicks)
+                    .filter(row => !current.some(old => old.bvid === row.bvid)).slice(0, 6)
+                return {rows, recent: rows.map(row => row.bvid)}
+            }
             property var favoriteIds: []
             property var firstPartIds: ({})
             function isFavorite(bvid, cid, ids, parts) { return false }
@@ -194,6 +199,7 @@ TestCase {
             controller.discoveryBusy = false
             controller.refreshRequests = 0
             home.prefetchBudget = 2
+            home.heldBatch = original.slice(0, 6)
             controller.discoveryRows = [original[0]]
             controller.bundledPicks = Array.from({length: 20}, (_, index) => ({
                 title: "内置视频 " + index, bvid: "bundled-" + index, author: "演唱者", cover: ""
@@ -222,8 +228,7 @@ TestCase {
             controller.bundledPicks = []
             controller.discoveryBusy = false
             controller.refreshRequests = 0
-            home.recentPicks = []
-            home.heldBatch = null
+            home.heldBatch = original.slice(0, 6)
             home.prefetchBudget = 0
         }
     }

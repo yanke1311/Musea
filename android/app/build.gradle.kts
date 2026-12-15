@@ -123,12 +123,15 @@ android {
     }
 
     defaultConfig {
-        applicationId = "app.musea.player"
+        // 体验版与正式版共存，Debug 和 Release 共用同一个体验版包名。
+        val preview = providers.gradleProperty("musea.sideBySide").orNull?.let { it.isEmpty() || it.toBoolean() } ?: false
+        applicationId = if (preview) "app.musea.player.debug" else "app.musea.player"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         minSdk = 28
         targetSdk = 37
         versionCode = museaVersionCode
         versionName = museaVersion
+        manifestPlaceholders["appLabel"] = if (preview) "Musea 体验版" else "@string/app_name"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }

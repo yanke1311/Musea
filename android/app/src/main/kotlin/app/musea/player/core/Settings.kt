@@ -3,6 +3,7 @@ package app.musea.player.core
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
@@ -12,6 +13,8 @@ import androidx.datastore.preferences.preferencesDataStoreFile
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.math.roundToInt
 
 /** 外观和界面偏好。播放顺序、音量等由 core 自己保存，不在这里。 */
@@ -39,6 +42,14 @@ object Settings {
         val lyricSize = intPreferencesKey("lyric_size")
         val lyricOffset = floatPreferencesKey("lyric_offset")
         val history = stringPreferencesKey("search_history")
+        val lastPlayed = stringPreferencesKey("home_last_played")
+        val homeRecent = stringPreferencesKey("home_recent")
+        val homeHeroes = stringPreferencesKey("home_heroes")
+        val homePicks = stringPreferencesKey("home_picks")
+        val homeRelated = stringPreferencesKey("home_related")
+        val homeRelatedSeed = stringPreferencesKey("home_related_seed")
+        val homeRelatedTitle = stringPreferencesKey("home_related_title")
+        val homeArtists = stringPreferencesKey("home_artists")
     }
 
     private const val HISTORY_MAX = 8
@@ -99,4 +110,77 @@ object Settings {
     }
 
     suspend fun clearHistory() = store.edit { it.remove(Keys.history) }
+
+    // ---------- 首页发现的落盘缓存 ----------
+    // 冷启动先画缓存，再联网刷新。标题里可能有换行和分隔符，统一按 JSON 编码，解析失败就当没有缓存。
+
+    suspend fun rememberPlayed(bvid: String, title: String) = store.edit {
+        it[Keys.lastPlayed] = "$bvid\n$title"
+    }
+
+    suspend fun lastPlayed(): Pair<String, String>? = store.data.first()[Keys.lastPlayed]?.let {
+        it.substringBefore('\n') to it.substringAfter('\n')
+    }
+
+    suspend fun homeHistory(): Pair<List<String>, List<String>> {
+        val data = store.data.first()
+        return data[Keys.homeRecent].orEmpty().lines().filter { it.isNotBlank() } to
+            data[Keys.homeHeroes].orEmpty().lines().filter { it.isNotBlank() }
+    }
+
+    suspend fun saveHomeHistory(recent: List<String>, heroes: List<String>) = store.edit {
+        it[Keys.homeRecent] = recent.joinToString("\n")
+        it[Keys.homeHeroes] = heroes.joinToString("\n")
+    }
+
+    suspend fun readHomePicks(): List<Video> = readVideos(Keys.homePicks)
+    suspend fun saveHomePicks(rows: List<Video>) = store.edit { it[Keys.homePicks] = encodeVideos(rows) }
+
+    suspend fun readHomeRelated(): List<Video> = readVideos(Keys.homeRelated)
+    suspend fun readHomeRelatedSeed(): String = store.data.first()[Keys.homeRelatedSeed].orEmpty()
+    suspend fun readHomeRelatedTitle(): String = store.data.first()[Keys.homeRelatedTitle].orEmpty()
+    suspend fun saveHomeRelated(rows: List<Video>, seed: String, title: String) = store.edit {
+        it[Keys.homeRelatedSeed] = seed
+        it[Keys.homeRelatedTitle] = title
+        it[Keys.homeRelated] = encodeVideos(rows)
+    }
+
+    suspend fun readHomeArtists(): List<ArtistInfo> = store.data.first()[Keys.homeArtists]?.let { raw ->
+        runCatching {
+            val array = JSONArray(raw)
+            (0 until array.length()).map { i ->
+                val row = array.getJSONObject(i)
+                ArtistInfo(row.getString("name"), row.getString("tag"))
+            }
+        }.getOrDefault(emptyList())
+    }.orEmpty()
+
+    suspend fun saveHomeArtists(rows: List<ArtistInfo>) = store.edit {
+        it[Keys.homeArtists] = JSONArray().apply {
+            rows.forEach { row -> put(JSONObject().put("name", row.name).put("tag", row.tag)) }
+        }.toString()
+    }
+
+    private suspend fun readVideos(key: Preferences.Key<String>): List<Video> = store.data.first()[key]?.let { raw ->
+        runCatching {
+            val array = JSONArray(raw)
+            (0 until array.length()).map { i ->
+                val row = array.getJSONObject(i)
+                Video(row.getString("bvid"), row.getString("title"), row.getString("up"), row.getString("cover"), row.getString("duration"))
+            }
+        }.getOrDefault(emptyList())
+    }.orEmpty()
+
+    private fun encodeVideos(rows: List<Video>): String = JSONArray().apply {
+        rows.forEach { row ->
+            put(
+                JSONObject()
+                    .put("bvid", row.bvid)
+                    .put("title", row.rawTitle)
+                    .put("up", row.up)
+                    .put("cover", row.cover)
+                    .put("duration", row.duration),
+            )
+        }
+    }.toString()
 }

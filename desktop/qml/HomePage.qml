@@ -10,7 +10,8 @@ Item {
     property bool motionEnabled: true
     Theme { id: theme }
     readonly property var picks: controller.discoveryRows
-    readonly property var tracks: controller.relatedRows.length ? controller.relatedRows : picks.slice(5, 14)
+    readonly property var tracks: (controller.relatedRows.length ? controller.relatedRows : picks)
+        .filter(row => !featuredBatch.some(card => card.bvid === row.bvid)).slice(0, 12)
     property int localHour: new Date().getHours()
     readonly property string greeting: localHour < 5 ? "夜深了" : localHour < 11 ? "早上好"
                                         : localHour < 14 ? "中午好" : localHour < 18 ? "下午好" : "晚上好"
@@ -19,57 +20,28 @@ Item {
     readonly property int batchSize: 6
     property var recentPicks: []
     property var heldBatch: null
+    property bool awaitingOnline: false
     property int prefetchBudget: 2
-    readonly property int sessionSeed: Math.floor(Math.random() * 2147483647)
-    readonly property var featuredPool: {
-        const rows = picks.slice()
-        let seed = (sessionSeed ^ Math.imul(dayNumber, 1597334677)) >>> 0
-        for (let i = rows.length - 1; i > 0; --i) {
-            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
-            const swap = seed % (i + 1)
-            const row = rows[i]
-            rows[i] = rows[swap]
-            rows[swap] = row
-        }
-        return rows
-    }
-    readonly property var bundledPicks: controller.bundledPicks ?? []
-    readonly property var bundledIds: new Set(bundledPicks.map(row => row.bvid))
-    readonly property var onlinePicks: featuredPool.filter(row => !bundledIds.has(row.bvid))
-    readonly property var featuredBatch: heldBatch ?? assembleBatch([])
-    readonly property int onlineReserve: onlinePicks.filter(row =>
-        !recentPicks.some(previous => samePick(previous, row))
-        && !featuredBatch.some(current => samePick(current, row))).length
-
-    function samePick(left, right) {
-        return left.bvid === right.bvid || left.title.trim().toLowerCase() === right.title.trim().toLowerCase()
-    }
-
-    function assembleBatch(current) {
-        const batch = []
-        const bundledOrder = featuredPool.filter(row => bundledIds.has(row.bvid)).concat(bundledPicks)
-        const candidates = onlinePicks.concat(bundledOrder)
-            .map((row, index) => ({ row, index, lastShown: recentPicks.findIndex(previous => samePick(previous, row)) }))
-            .sort((left, right) => left.lastShown - right.lastShown || left.index - right.index)
-        for (const { row } of candidates) {
-            if (batch.length === batchSize) break
-            if (!current.some(previous => samePick(previous, row)) && !batch.some(previous => samePick(previous, row)))
-                batch.push(row)
-        }
-        // Only a very small catalogue can require sharing a card with the previous batch.
-        for (const row of current) {
-            if (batch.length === batchSize) break
-            if (!batch.some(previous => samePick(previous, row)))
-                batch.push(row)
-        }
-        return batch
-    }
+    readonly property var bundledIds: new Set((controller.bundledPicks ?? []).map(row => row.bvid))
+    readonly property var featuredBatch: heldBatch ?? []
+    readonly property int onlineReserve: picks.filter(row =>
+        !bundledIds.has(row.bvid) && !recentPicks.includes(row.bvid)).length
 
     function nextBatch() {
-        const current = featuredBatch
-        recentPicks = recentPicks.filter(row => !current.some(previous => samePick(previous, row))).concat(current).slice(-64)
-        heldBatch = assembleBatch(current)
-        prefetchBudget = Math.max(prefetchBudget, 2)
+        awaitingOnline = false
+        const batch = controller.homeBatch(featuredBatch)
+        if (!batch.rows.length) return
+        recentPicks = batch.recent
+        heldBatch = batch.rows
+        prefetchBudget = 2
+    }
+
+    Component.onCompleted: {
+        nextBatch()
+        awaitingOnline = featuredBatch.every(row => bundledIds.has(row.bvid))
+    }
+    onPicksChanged: {
+        if (awaitingOnline && picks.some(row => !bundledIds.has(row.bvid))) nextBatch()
     }
 
     Timer {
@@ -113,6 +85,7 @@ Item {
         const today = calendarDay(now)
         if (today !== dayNumber) {
             dayNumber = today
+            nextBatch()
         }
     }
 

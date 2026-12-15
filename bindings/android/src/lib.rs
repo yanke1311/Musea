@@ -507,6 +507,30 @@ impl PlayerLibrary {
     }
 }
 
+#[derive(Record)]
+pub struct HomeCandidate {
+    pub id: String,
+    pub title: String,
+    pub bundled: bool,
+    pub personal: bool,
+}
+
+#[derive(Record)]
+pub struct HomeBatch {
+    pub ids: Vec<String>,
+    pub recent: Vec<String>,
+    pub heroes: Vec<String>,
+}
+
+#[uniffi::export]
+pub fn home_batch(rows: Vec<HomeCandidate>, recent: Vec<String>, heroes: Vec<String>, current: Vec<String>) -> HomeBatch {
+    let rows = rows.into_iter().map(|r| musea_core::HomeCandidate {
+        id: r.id, title: r.title, bundled: r.bundled, personal: r.personal,
+    }).collect();
+    let batch = musea_core::home::home_batch(rows, recent, heroes, current);
+    HomeBatch { ids: batch.ids, recent: batch.recent, heroes: batch.heroes }
+}
+
 /// 内置的起始推荐，不访问网络。
 #[uniffi::export]
 pub fn starter_picks() -> Vec<SearchItem> {

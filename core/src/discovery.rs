@@ -108,18 +108,25 @@ async fn refresh_picks(client: &Client, cookie: Option<&HeaderValue>) -> Result<
         refresh_bilibili(client, cookie, round),
         online_picks::discover(client, cookie, round)
     );
-    if external.is_empty() {
+    if external.is_empty() && bilibili.is_err() {
         return bilibili;
     }
-    let mut picks = bilibili.unwrap_or_else(|_| starter_picks());
-    let mut ids: HashSet<_> = picks.iter().map(|row| row.bvid.clone()).collect();
-    picks.extend(external.into_iter().filter(|row| ids.insert(row.bvid.clone())));
-    Ok(picks)
+    // 在线发现在前、内置片单垫底：调用方按返回顺序取头部时，先看到的是新发现的内容。
+    Ok(online_first(external, bilibili.unwrap_or_else(|_| starter_picks())))
+}
+
+/// 先放在线发现，再放其余（已含内置片单），按 bvid 去重且保持各自内部顺序。
+fn online_first(online: Vec<Item>, rest: Vec<Item>) -> Vec<Item> {
+    let mut ids = HashSet::new();
+    online
+        .into_iter()
+        .chain(rest)
+        .filter(|row| ids.insert(row.bvid.clone()))
+        .collect()
 }
 
 async fn refresh_bilibili(client: &Client, cookie: Option<&HeaderValue>, round: usize) -> Result<Vec<Item>, Error> {
     let catalog = catalog();
-    let catalog_len = catalog.len();
     let mut sources = HashSet::new();
     let mut days_seeds: Vec<_> = catalog.iter()
         .filter(|entry| sources.insert(entry.owner.mid))
@@ -155,16 +162,18 @@ async fn refresh_bilibili(client: &Client, cookie: Option<&HeaderValue>, round: 
         }
     }
     batches.sort_by_key(|(position, _, _)| *position);
-    let mut picks = catalog;
+    let mut fresh = Vec::new();
     for (_, mid, row) in batches {
-        if is_new_pick(&row, mid, &picks) {
-            picks.push(row);
+        if is_new_pick(&row, mid, &fresh) {
+            fresh.push(row);
         }
     }
-    if picks.len() == catalog_len {
+    if fresh.is_empty() {
         return Err(Error::Network("暂未发现可加入的精选，已保留原片单".into()));
     }
-    Ok(picks.into_iter().map(into_item).collect())
+    // 新发现排在内置片单之前：调用方取头部时先看到的是刚发现的内容。
+    fresh.extend(catalog);
+    Ok(fresh.into_iter().map(into_item).collect())
 }
 
 fn is_new_pick(row: &Video, mid: u64, picks: &[Video]) -> bool {

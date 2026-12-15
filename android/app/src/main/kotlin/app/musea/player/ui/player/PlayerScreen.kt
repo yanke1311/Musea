@@ -69,7 +69,9 @@ import app.musea.player.ui.LocalPlayerState
 import app.musea.player.ui.Sheet
 import app.musea.player.ui.components.Cover
 import app.musea.player.ui.components.GlyphBtn
-import app.musea.player.ui.components.LocalPlayerVisibility
+import app.musea.player.ui.components.favoritePulse
+import app.musea.player.playback.Progress
+import androidx.compose.runtime.State
 import app.musea.player.ui.components.LocalSharedScope
 import app.musea.player.ui.components.ThinSlider
 import app.musea.player.ui.components.plainClickable
@@ -86,6 +88,7 @@ import musea.core.PlayOrder
 import musea.core.PlayState
 
 /** 小播放条的封面和播放页的大封面共用这个键，展开时封面从小的长成大的。 */
+internal const val CoverDuration = 360
 const val NowCoverKey = "cover-now"
 
 /**
@@ -93,7 +96,7 @@ const val NowCoverKey = "cover-now"
  * core 仍是唯一的推进者，这里只读播放状态并调用引擎。
  */
 @Composable
-fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
+fun PlayerScreen(shown: Boolean, contentVisible: Boolean, onClose: () -> Unit, modifier: Modifier = Modifier) {
     val state = LocalPlayerState.current
     val engine = LocalEngine.current
     val actions = LocalActions.current
@@ -104,10 +107,13 @@ fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
     }
     var lyrics by rememberSaveable { mutableStateOf(false) }
     var retry by remember { mutableStateOf(0) }
-    val captions = rememberLyrics(track, retry)
-    val progress by engine.progress.collectAsStateWithLifecycle()
-    val time = progress.positionMs + (app.musea.player.ui.LocalPrefs.current.lyricOffset * 1000).toLong()
-    val active = captions.lines.activeAt(time)
+    val captions = if (contentVisible) rememberLyrics(track, retry) else Lyrics()
+    val progress = if (contentVisible) engine.progress.collectAsStateWithLifecycle()
+        else remember(track) { mutableStateOf(engine.progress.value) }
+    val offset = (app.musea.player.ui.LocalPrefs.current.lyricOffset * 1000).toLong()
+    val active by remember(captions, offset, progress) {
+        androidx.compose.runtime.derivedStateOf { captions.lines.activeAt(progress.value.positionMs + offset) }
+    }
     val scope = rememberCoroutineScope()
     val dismissAt = with(LocalDensity.current) { 150.dp.toPx() }
     var dragPx by remember { mutableFloatStateOf(0f) }
@@ -121,7 +127,14 @@ fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
         }
     }
 
-    BackHandler { if (lyrics) lyrics = false else onClose() }
+    androidx.compose.runtime.LaunchedEffect(contentVisible) {
+        if (!contentVisible) {
+            lyrics = false
+            dragPx = 0f
+            settle.snapTo(0f)
+        }
+    }
+    BackHandler(enabled = shown) { if (lyrics) lyrics = false else onClose() }
 
     BoxWithConstraints(
         modifier
@@ -182,41 +195,33 @@ fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
                 onBack = { if (lyrics) lyrics = false else onClose() },
                 onInfo = { actions.openSheet(Sheet.Parts(track.bvid)) },
             )
-            if (lyrics) {
-                LyricsPane(
-                    track = track,
-                    favorite = state.now.favorite,
-                    captions = captions,
-                    active = active,
-                    onLogin = {
-                        if (captions.failed) retry++ else actions.openSheet(Sheet.Login)
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-            } else {
-                // 封面、留白和歌曲信息共用点击区域，内部按钮优先处理自己的点击。
-                Column(Modifier.weight(1f).fillMaxWidth().plainClickable { lyrics = true }) {
-                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                        CoverStage(track)
-                    }
-                    Column(Modifier.padding(horizontal = inset)) {
-                        SongInfo(track, normal, long, partLabel, state.now.favorite)
-                        Verse(state, verseHeight, captions, active)
+            Crossfade(lyrics, Modifier.weight(1f), tween(if (reduced) 0 else 190), label = "lyrics") { showLyrics ->
+                if (showLyrics) {
+                    LyricsPane(
+                        track = track,
+                        favorite = state.now.favorite,
+                        captions = captions,
+                        active = active,
+                        onLogin = {
+                            if (captions.failed) retry++ else actions.openSheet(Sheet.Login)
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    // 封面、留白和歌曲信息共用点击区域，内部按钮优先处理自己的点击。
+                    Column(Modifier.fillMaxSize().plainClickable { lyrics = true }) {
+                        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                            CoverStage(track, shown)
+                        }
+                        Column(Modifier.padding(horizontal = inset)) {
+                            SongInfo(track, normal, long, partLabel, state.now.favorite)
+                            Verse(state, verseHeight, captions, active)
+                        }
                     }
                 }
             }
             Column(Modifier.padding(horizontal = inset).padding(bottom = bottomSpace)) {
-                ThinSlider(
-                    positionMs = progress.positionMs,
-                    durationMs = progress.durationMs,
-                    onSeek = engine::seekTo,
-                    modifier = Modifier.padding(top = if (compact) 16.dp else 20.dp),
-                )
-                val timeStyle = textStyle(12, 500, spacing = 0.12f, color = Ink.PlayerText.copy(alpha = 0.76f)).copy(fontFeatureSettings = "tnum")
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(clock(progress.positionMs / 1000), style = timeStyle)
-                    Text(if (progress.durationMs > 0) clock(progress.durationMs / 1000) else "--:--", style = timeStyle)
-                }
+                Timeline(compact, progress)
                 Controls(
                     state = state,
                     roundSize = if (compact) 56.dp else 70.dp,
@@ -227,6 +232,26 @@ fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
     }
 }
 
+@Composable
+private fun Timeline(compact: Boolean, value: State<Progress>) {
+    val engine = LocalEngine.current
+    val progress by value
+    ThinSlider(
+        positionMs = progress.positionMs,
+        durationMs = progress.durationMs,
+        onSeek = engine::seekTo,
+        modifier = Modifier.padding(top = if (compact) 16.dp else 20.dp),
+    )
+    val timeStyle = textStyle(12, 500, spacing = 0.12f, color = Ink.PlayerText.copy(alpha = 0.76f)).copy(fontFeatureSettings = "tnum")
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(clock(progress.positionMs / 1000), style = timeStyle)
+        Text(if (progress.durationMs > 0) clock(progress.durationMs / 1000) else "--:--", style = timeStyle)
+    }
+}
+
+private fun backdropRequest(context: android.content.Context, cover: String) =
+    ImageRequest.Builder(context).data(cover).size(144, 144).transformations(BackdropBlur).build()
+
 private val NowPlaying.partLabel: String
     get() = if (partIndex != null && partCount != null) "P$partIndex / $partCount" else ""
 
@@ -235,8 +260,7 @@ private val NowPlaying.partLabel: String
 private fun Backdrop(cover: String) {
     val context = LocalContext.current
     val request = remember(context, cover) {
-        ImageRequest.Builder(context).data(cover).size(144, 144)
-            .transformations(BackdropBlur).build()
+        backdropRequest(context, cover)
     }
     val muted = remember { ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0.46f) }) }
     Box(Modifier.fillMaxSize().background(Ink.PlayerBg)) {
@@ -303,18 +327,17 @@ private fun PlayerBar(track: TrackInfo, onBack: () -> Unit, onInfo: () -> Unit) 
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
-private fun CoverStage(track: TrackInfo) {
+private fun CoverStage(track: TrackInfo, shown: Boolean) {
     val shared = LocalSharedScope.current
-    val visibility = LocalPlayerVisibility.current
-    var preview by remember(track.bvid, track.cid) { mutableStateOf(false) }
+    var preview by remember(track.bvid, track.cid, shown) { mutableStateOf(false) }
     BackHandler(enabled = preview) { preview = false }
     val reduced = app.musea.player.ui.LocalPrefs.current.reduceMotion
-    val coverModifier = if (shared != null && visibility != null) {
+    val coverModifier = if (shared != null) {
         // 过渡期间不按父布局裁剪，否则封面飞出小播放条的部分会被切掉。
         with(shared) {
-            Modifier.sharedElement(
-                rememberSharedContentState(app.musea.player.ui.LocalCoverOrigin.current.value), visibility,
-                boundsTransform = { _, _ -> tween(420) },
+            Modifier.sharedElementWithCallerManagedVisibility(
+                rememberSharedContentState(app.musea.player.ui.LocalCoverOrigin.current.value), shown,
+                boundsTransform = { _, _ -> tween(CoverDuration) },
                 clipInOverlayDuringTransition = OverlayClip(RectangleShape),
             )
         }
@@ -369,7 +392,7 @@ private fun HeartAndComment(favorite: Boolean, onComment: () -> Unit) {
     val engine = LocalEngine.current
     // 交互稿里这一列贴着右边缘往外出 7px，图标的视觉重心才对齐。
     Row(Modifier.offset(x = 7.dp)) {
-        GlyphBtn(if (favorite) MuseaIcons.HeartFilled else MuseaIcons.Heart, Ink.PlayerHeart, iconSize = 22.dp, width = 40.dp, height = 40.dp) {
+        GlyphBtn(if (favorite) MuseaIcons.HeartFilled else MuseaIcons.Heart, Ink.PlayerHeart, modifier = Modifier.favoritePulse(favorite), iconSize = 22.dp, width = 40.dp, height = 40.dp) {
             engine.toggleFavorite()
         }
         GlyphBtn(MuseaIcons.Comment, Ink.PlayerText.copy(alpha = 0.85f), iconSize = 22.dp, width = 40.dp, height = 40.dp, onClick = onComment)

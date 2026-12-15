@@ -1,6 +1,5 @@
 package app.musea.player.ui.components
 
-import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,6 +23,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -55,7 +55,6 @@ import app.musea.player.ui.theme.MuseaPalette
 /** 封面共享元素过渡用：列表里的小封面展开成播放页的大封面。 */
 val LocalMainVisible = compositionLocalOf { true }
 val LocalSharedScope = compositionLocalOf<SharedTransitionScope?> { null }
-val LocalPlayerVisibility = compositionLocalOf<AnimatedVisibilityScope?> { null }
 
 /**
  * 字号支持半号的版本（10.5sp 这种）。lineHeight 是字号的倍数（1.45 就是 1.45 倍行高），
@@ -77,6 +76,23 @@ fun textStyle(size: Int, weight: Int = 400, lineHeight: Float? = null, spacing: 
 /** 没有点击水波的可点击修饰符：交互稿的按压反馈是整体变淡，不用 ripple。 */
 fun Modifier.plainClickable(enabled: Boolean = true, onClick: () -> Unit): Modifier =
     clickable(enabled = enabled, interactionSource = null, indication = null, onClick = onClick)
+
+@Composable
+fun Modifier.favoritePulse(favorite: Boolean): Modifier {
+    if (app.musea.player.ui.LocalPrefs.current.reduceMotion) return this
+    val scale = remember { androidx.compose.animation.core.Animatable(1f) }
+    var previous by remember { mutableStateOf(favorite) }
+    androidx.compose.runtime.LaunchedEffect(favorite) {
+        val pulse = favorite && !previous
+        previous = favorite
+        if (pulse) scale.animateTo(1.16f, androidx.compose.animation.core.tween(95))
+        scale.animateTo(1f, androidx.compose.animation.core.spring(dampingRatio = 0.62f))
+    }
+    return graphicsLayer {
+        scaleX = scale.value
+        scaleY = scale.value
+    }
+}
 
 /** 一个图标按钮。width/height 是占位和可点区域，iconSize 是图标本身。 */
 @Composable

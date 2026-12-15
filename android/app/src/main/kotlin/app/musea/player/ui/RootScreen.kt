@@ -55,11 +55,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.ui.layout.layout
 import app.musea.player.ui.components.LocalMainVisible
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -75,7 +77,7 @@ import app.musea.player.playback.PlaybackEngine
 import app.musea.player.playback.PlayerUiState
 import app.musea.player.ui.components.Cover
 import app.musea.player.ui.components.GlyphBtn
-import app.musea.player.ui.components.LocalPlayerVisibility
+import app.musea.player.ui.components.favoritePulse
 import app.musea.player.ui.components.LocalSharedScope
 import app.musea.player.ui.components.plainClickable
 import app.musea.player.ui.components.textStyle
@@ -150,6 +152,10 @@ fun MuseaRoot(engine: PlaybackEngine, prefs: Prefs, searchVm: SearchViewModel) {
     // 播放页是深色的，状态栏和导航栏的图标要跟着变亮。
     val view = LocalView.current
     val focus = LocalFocusManager.current
+    val listening = state.now.track?.takeIf { state.isPlaying }
+    LaunchedEffect(listening?.bvid) {
+        if (listening != null) app.musea.player.core.Settings.rememberPlayed(listening.bvid, listening.videoTitle)
+    }
     val playerShown = playerOpen && state.now.track != null
     val origin = remember { mutableStateOf<Any>(NowCoverKey) }
     LaunchedEffect(engine) {
@@ -210,8 +216,11 @@ fun MuseaRoot(engine: PlaybackEngine, prefs: Prefs, searchVm: SearchViewModel) {
         val reduced = prefs.reduceMotion
         SharedTransitionLayout(Modifier.fillMaxSize()) {
             CompositionLocalProvider(LocalSharedScope provides if (reduced) null else this) {
-                val visibility = remember { MutableTransitionState(false) }
-                visibility.targetState = playerShown
+                val opacity = animateFloatAsState(
+                    if (playerShown) 1f else 0f,
+                    tween(if (reduced) 100 else if (playerShown) 270 else 230),
+                    label = "player",
+                )
                 Box(
                     Modifier
                         .fillMaxSize()
@@ -224,7 +233,7 @@ fun MuseaRoot(engine: PlaybackEngine, prefs: Prefs, searchVm: SearchViewModel) {
                     // 播放页覆盖后隐藏底层，保留当前标签页和滚动位置。
                     val semantics = if (playerShown) Modifier.clearAndSetSemantics {} else Modifier
                     Box(Modifier.fillMaxSize().then(semantics).graphicsLayer {
-                        alpha = if (visibility.currentState && visibility.isIdle) 0f else 1f
+                        alpha = if (playerShown && opacity.value == 1f) 0f else 1f
                     }) {
                         CompositionLocalProvider(LocalMainVisible provides !playerShown) {
                             MainPage(
@@ -237,17 +246,24 @@ fun MuseaRoot(engine: PlaybackEngine, prefs: Prefs, searchVm: SearchViewModel) {
                             )
                         }
                     }
-                    // 播放页：整层淡入，封面靠共享元素动画从小播放条的那张长成大的。
-                    AnimatedVisibility(
-                        visibleState = visibility,
-                        modifier = Modifier.fillMaxSize(),
-                        // 这里只用淡入淡出：容器如果同时做尺寸动画，封面共享元素会落在错误的边界上。
-                        enter = fadeIn(tween(if (reduced) 120 else 270)),
-                        exit = fadeOut(tween(if (reduced) 100 else 230)),
-                    ) {
-                        CompositionLocalProvider(LocalPlayerVisibility provides this) {
-                            PlayerScreen(onClose = { origin.value = NowCoverKey; playerOpen = false })
+                    // 保留已测量的播放页。完全收起后不放置子树，避免绘制、触摸与无障碍焦点穿透。
+                    if (state.now.track != null) {
+                        val fading by remember(opacity) {
+                            androidx.compose.runtime.derivedStateOf { opacity.value > 0f }
                         }
+                        PlayerScreen(
+                            contentVisible = playerShown || fading,
+                            shown = playerShown,
+                            onClose = { origin.value = NowCoverKey; playerOpen = false },
+                            modifier = Modifier.layout { measurable, constraints ->
+                                val page = measurable.measure(constraints)
+                                layout(page.width, page.height) {
+                                    if (playerShown || opacity.value > 0f) {
+                                        page.placeWithLayer(0, 0) { alpha = opacity.value }
+                                    }
+                                }
+                            },
+                        )
                     }
                 }
             }
@@ -346,7 +362,7 @@ private fun MiniPlayer(state: PlayerUiState, onOpen: () -> Unit) {
                     modifier = Modifier.padding(top = 3.dp),
                 )
             }
-            GlyphBtn(if (state.now.favorite) MuseaIcons.HeartFilled else MuseaIcons.Heart, Ink.Heart, iconSize = 23.dp, width = 37.dp, height = 44.dp) {
+            GlyphBtn(if (state.now.favorite) MuseaIcons.HeartFilled else MuseaIcons.Heart, Ink.Heart, modifier = Modifier.favoritePulse(state.now.favorite), iconSize = 23.dp, width = 37.dp, height = 44.dp) {
                 engine.toggleFavorite()
             }
             Box(Modifier.width(37.dp).height(44.dp).plainClickable { engine.togglePlayPause() }, contentAlignment = Alignment.Center) {
@@ -358,10 +374,14 @@ private fun MiniPlayer(state: PlayerUiState, onOpen: () -> Unit) {
             }
             GlyphBtn(MuseaIcons.Queue, Ink.Text, iconSize = 22.dp, width = 37.dp, height = 44.dp) { actions.openSheet(Sheet.Queue) }
         }
-        val progress by engine.progress.collectAsStateWithLifecycle()
-        val fraction = if (progress.durationMs > 0) (progress.positionMs.toFloat() / progress.durationMs).coerceIn(0f, 1f) else 0f
-        Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(2.dp).background(Color(0x0A15261D)))
-        Box(Modifier.align(Alignment.BottomStart).fillMaxWidth(fraction).height(2.dp).background(palette.accent))
+        val progress = engine.progress.collectAsStateWithLifecycle()
+        Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(2.dp).drawBehind {
+            val value = progress.value
+            if (value.durationMs > 0) {
+                val fraction = (value.positionMs.toFloat() / value.durationMs).coerceIn(0f, 1f)
+                drawRect(palette.accent, size = size.copy(width = size.width * fraction))
+            }
+        })
     }
 }
 
