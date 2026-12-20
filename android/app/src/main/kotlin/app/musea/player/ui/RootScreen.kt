@@ -111,6 +111,11 @@ fun MuseaRoot(engine: PlaybackEngine, prefs: Prefs, searchVm: SearchViewModel) {
         }
         return
     }
+    val updates = androidx.lifecycle.viewmodel.compose.viewModel<app.musea.player.ui.sheets.UpdateViewModel>()
+    androidx.lifecycle.compose.LifecycleResumeEffect(updates) {
+        updates.checkDaily()
+        onPauseOrDispose { }
+    }
     val palette = remember(prefs.family, prefs.tone) { MuseaPalette.of(prefs.family, prefs.tone) }
     var tab by rememberSaveable { mutableStateOf(Tab.HOME) }
     var playerOpen by rememberSaveable { mutableStateOf(false) }

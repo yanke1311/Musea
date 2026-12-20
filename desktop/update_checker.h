@@ -1,6 +1,6 @@
 #pragma once
 
-#include <QNetworkAccessManager>
+#include "musea_bridge/lib.h"
 #include <QObject>
 #include <QString>
 #include <QUrl>
@@ -17,8 +17,7 @@ class UpdateChecker final : public QObject {
     Q_PROPERTY(double progress READ progress NOTIFY progressChanged)
 
 public:
-    explicit UpdateChecker(const QString& currentVersion, const QUrl& endpoint = QUrl(
-        QStringLiteral("https://api.github.com/repos/yanke1311/Musea/releases/latest")));
+    explicit UpdateChecker(const QString& currentVersion, const QUrl& endpoint = {}, const QString& cache = {});
 
     bool checking() const { return checking_; }
     QString status() const { return status_; }
@@ -36,7 +35,6 @@ signals:
     void progressChanged();
 
 private:
-    void handleReply(QNetworkReply* reply);
     void finish(const QString& status, const QUrl& releaseUrl = {}, const QString& releaseNotes = {});
 
     QString currentVersion_;
@@ -45,11 +43,8 @@ private:
     QString status_;
     QString releaseNotes_;
     QUrl releaseUrl_;
-    QUrl assetUrl_;
-    QString installerName_, phase_;
-    QByteArray expectedDigest_;
-    qint64 assetSize_ = 0;
+    QString installerName_, phase_, cache_;
+    musea::UpdateInfo info_{};
     double progress_ = 0;
     std::unique_ptr<QTemporaryDir> staging_;
-    QNetworkAccessManager network_;
 };

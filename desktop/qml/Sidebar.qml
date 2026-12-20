@@ -6,6 +6,7 @@ import QtQuick.Effects
 Item {
     id: side
     required property QtObject controller
+    property bool updateAvailable: false
     property string page: "home"
     property int windowInset: 0
     signal navigate(string page)
@@ -163,6 +164,14 @@ Item {
                 Layout.preferredWidth: 84
                 horizontalPadding: 8
                 onClicked: side.showSettings(settingsButton)
+                Rectangle {
+                    visible: side.updateAvailable
+                    anchors { top: parent.top; right: parent.right; margins: 5 }
+                    width: 7
+                    height: 7
+                    radius: 4
+                    color: theme.accentDeep
+                }
             }
 
             ItemDelegate {

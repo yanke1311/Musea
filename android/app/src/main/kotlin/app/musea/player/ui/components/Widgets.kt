@@ -274,7 +274,7 @@ fun StateCard(
 /** 底部抽屉：顶部 27dp 圆角、纸白底色、顶部一条小把手。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MuseaSheet(onDismiss: () -> Unit, content: @Composable () -> Unit) {
+fun MuseaSheet(onDismiss: () -> Unit, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
     val palette = LocalPalette.current
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(

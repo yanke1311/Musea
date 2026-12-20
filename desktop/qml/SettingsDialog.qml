@@ -586,8 +586,8 @@ MuseaDialog {
                                     text: dialog.updates?.checking ? "正在检查…"
                                         : phase === "available" ? "立即更新"
                                         : phase === "downloading" ? "下载中 " + Math.floor(fillProgress * 100) + "%"
-                                        : phase === "failed" ? "下载失败"
-                                        : phase === "ready" ? "立即安装"
+                                        : phase === "failed" ? "重试下载"
+                                        : phase === "ready" ? (Qt.platform.os === "osx" ? "打开 DMG" : "立即安装")
                                         : phase === "installing" ? "安装中…"
                                         : "检查更新"
                                     emphasis: phase === "ready" || phase === "available" ? "primary" : "secondary"
@@ -621,7 +621,7 @@ MuseaDialog {
                                 MuseaButton {
                                     id: releaseLink
                                     objectName: "openUpdateRelease"
-                                    visible: !(dialog.updates?.phase ?? "") && (dialog.updates?.releaseUrl.toString() ?? "").length > 0
+                                    visible: (dialog.updates?.releaseUrl.toString() ?? "").length > 0
                                     text: "打开下载页"
                                     onClicked: Qt.openUrlExternally(dialog.updates.releaseUrl)
                                 }

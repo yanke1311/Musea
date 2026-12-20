@@ -674,3 +674,32 @@ impl VideoSearch {
         Ok(self.lock()?.preview_source(&bvid, cid as u64)?)
     }
 }
+
+#[derive(Record)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub notes: String,
+    pub name: String,
+    pub size: u64,
+    pub digest: String,
+}
+
+#[uniffi::export]
+pub fn check_update(current: String) -> Result<UpdateInfo, MuseaError> {
+    let info = musea_core::update::check_update(&current, "android.apk", "")
+        .map_err(|detail| MuseaError::Network { detail })?;
+    Ok(UpdateInfo {
+        version: info.version, notes: info.notes, name: info.name,
+        size: info.size, digest: info.digest,
+    })
+}
+
+#[uniffi::export]
+pub fn download_update(info: UpdateInfo, path: String) -> Result<(), MuseaError> {
+    let info = musea_core::UpdateInfo {
+        version: info.version, notes: info.notes, name: info.name,
+        size: info.size, digest: info.digest,
+    };
+    musea_core::update::download_update(&info, &path, "")
+        .map_err(|detail| MuseaError::Network { detail })
+}

@@ -171,18 +171,19 @@ TestCase {
             mockUpdates.phase = "available"
             compare(check.text, "立即更新")
             compare(check.emphasis, "primary")
-            verify(!openRelease.visible)
+            verify(openRelease.visible)
             mouseClick(check)
             mockUpdates.progress = 0.42
             compare(check.text, "下载中 42%")
             compare(check.fillProgress, 0.42)
             verify(!check.enabled)
             mockUpdates.phase = "failed"
-            compare(check.text, "下载失败")
+            compare(check.text, "重试下载")
+            verify(openRelease.visible)
             mouseClick(check)
             compare(mockUpdates.phase, "downloading")
             mockUpdates.phase = "ready"
-            compare(check.text, "立即安装")
+            compare(check.text, Qt.platform.os === "osx" ? "打开 DMG" : "立即安装")
             mouseClick(check)
             compare(mockUpdates.phase, "installing")
         } finally {

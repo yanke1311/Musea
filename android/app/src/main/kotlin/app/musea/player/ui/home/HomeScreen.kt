@@ -452,7 +452,12 @@ private fun HomeHeader() {
         )
         Spacer(Modifier.weight(1f))
         GlyphBtn(MuseaIcons.Paint, palette.deep, iconSize = 21.dp, width = 44.dp, height = 48.dp) { actions.openSheet(Sheet.Palette) }
-        GlyphBtn(MuseaIcons.Tune, Ink.Text, iconSize = 21.dp, width = 44.dp, height = 48.dp) { actions.openSheet(Sheet.Settings) }
+        Box {
+            GlyphBtn(MuseaIcons.Tune, Ink.Text, iconSize = 21.dp, width = 44.dp, height = 48.dp) { actions.openSheet(Sheet.Settings) }
+            val updates = viewModel<app.musea.player.ui.sheets.UpdateViewModel>()
+            if (updates.hasUpdate) Box(Modifier.align(Alignment.TopEnd).padding(top = 8.dp, end = 6.dp)
+                .size(7.dp).background(palette.accent, androidx.compose.foundation.shape.CircleShape))
+        }
         val loggedIn = account.name.isNotBlank()
         Box(
             Modifier.size(48.dp).clip(CircleShape)

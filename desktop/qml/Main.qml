@@ -51,6 +51,33 @@ ApplicationWindow {
     property bool floatingLyrics: false
     property real reveal: 0
     Core.Settings {
+        id: updatePreferences
+        location: root.configDir.toString() + "/updates.ini"
+        property string checkedDay: ""
+        property string availableFor: ""
+    }
+    Timer {
+        interval: 5000
+        running: root.visible && !!root.updates
+        onTriggered: {
+            if (updatePreferences.checkedDay !== Qt.formatDate(new Date(), "yyyy-MM-dd")
+                    && !root.updates.checking && !root.updates.phase)
+                root.updates.check()
+        }
+    }
+    Connections {
+        target: root.updates
+        function onStatusChanged() {
+            if (root.updates.checking) {
+                updatePreferences.checkedDay = Qt.formatDate(new Date(), "yyyy-MM-dd")
+            } else if (root.updates.releaseUrl.toString().includes("/releases/tag/")) {
+                updatePreferences.availableFor = Qt.application.version
+            } else if (!root.updates.releaseUrl.toString()) {
+                updatePreferences.availableFor = ""
+            }
+        }
+    }
+    Core.Settings {
         id: preferences
         location: root.configDir.toString() + "/appearance.ini"
         property bool lyricsVisible: true
@@ -154,6 +181,7 @@ ApplicationWindow {
         spacing: 0
 
         Sidebar {
+            updateAvailable: updatePreferences.availableFor === Qt.application.version
             controller: root.player
             page: root.page
             windowInset: root.titleInset

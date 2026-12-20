@@ -8,6 +8,7 @@
 mod bili;
 pub mod discovery;
 pub mod home;
+pub mod update;
 pub mod engine;
 pub mod error;
 mod input;
@@ -24,6 +25,15 @@ use session::{PlayOrder, PlayState, Track};
 
 #[cxx::bridge(namespace = "musea")]
 mod ffi {
+    #[derive(Clone, Debug, Default)]
+    struct UpdateInfo {
+        version: String,
+        notes: String,
+        name: String,
+        size: u64,
+        digest: String,
+    }
+
     struct HomeBatch {
         ids: Vec<String>,
         recent: Vec<String>,
@@ -177,6 +187,8 @@ mod ffi {
         fn share_discovery_session(self: &mut VideoSearch, session: &DiscoverySession);
         fn new_video_search() -> Result<Box<VideoSearch>>;
         fn search_videos(self: &mut VideoSearch, keyword: &str, page: u32) -> Result<SearchPage>;
+        fn check_update(current: &str, platform: &str, endpoint: &str) -> Result<UpdateInfo>;
+        fn download_update(info: &UpdateInfo, path: &str, endpoint: &str) -> Result<()>;
         fn home_batch(rows: Vec<HomeCandidate>, recent: Vec<String>, heroes: Vec<String>, current: Vec<String>) -> HomeBatch;
         fn starter_picks() -> Vec<SearchItem>;
         fn subtitles(self: &VideoSearch, bvid: &str, cid: u64) -> Result<Subtitles>;
@@ -413,7 +425,8 @@ impl VideoSearch {
     }
 }
 
-pub use ffi::{HomeBatch, HomeCandidate};
+pub use ffi::{HomeBatch, HomeCandidate, UpdateInfo};
+use update::{check_update, download_update};
 use home::home_batch;
 
 fn starter_picks() -> Vec<ffi::SearchItem> {

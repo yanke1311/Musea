@@ -77,6 +77,7 @@ fun AppSheet(sheet: Sheet) {
         is Sheet.Parts -> PartsSheet(sheet.bvid)
         Sheet.Palette -> MuseaSheet(LocalDismissSheet.current) { PaletteSheet() }
         Sheet.Settings -> MuseaSheet(LocalDismissSheet.current) { SettingsSheet() }
+        Sheet.Update -> MuseaSheet(LocalDismissSheet.current) { UpdateSheet() }
         Sheet.Login -> LoginSheet()
         is Sheet.Comments -> CommentsSheet(sheet.bvid)
     }
@@ -353,13 +354,8 @@ private fun SettingsSheet() {
         item(key = "dense") { SettingRow("曲目列表", listOf("舒展", "紧凑"), if (prefs.dense) 1 else 0) { scope.launch { Settings.setDense(it == 1) } } }
         item(key = "motion") { SettingRow("减少动效", listOf("关闭", "开启"), if (prefs.reduceMotion) 1 else 0) { scope.launch { Settings.setReduceMotion(it == 1) } } }
 
-        item(key = "foot") {
-            Text(
-                "幕声 Musea",
-                style = textStyle(11, 400, 1.7f, color = Ink.Text.copy(alpha = 0.72f)),
-                modifier = Modifier.padding(start = 4.dp, top = 18.dp),
-            )
-        }
+        item(key = "about") { GroupLabel("关于") }
+        item(key = "updates") { UpdateRow() }
     }
 }
 

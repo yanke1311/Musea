@@ -1008,6 +1008,7 @@ dependencies = [
  "keyring",
  "qrcodegen",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

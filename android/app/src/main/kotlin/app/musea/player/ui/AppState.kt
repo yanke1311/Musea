@@ -17,6 +17,7 @@ sealed interface Sheet {
     data object Queue : Sheet
     data object Palette : Sheet
     data object Settings : Sheet
+    data object Update : Sheet
     data class Comments(val bvid: String) : Sheet
     data object Login : Sheet
     data class Parts(val bvid: String) : Sheet

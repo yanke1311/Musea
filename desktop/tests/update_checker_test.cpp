@@ -1,6 +1,19 @@
 #include "../update_checker.h"
 
 #include <QCoreApplication>
+#ifdef Q_OS_MACOS
+#include <QDesktopServices>
+#include <QGuiApplication>
+
+class DiskImageHandler : public QObject {
+    Q_OBJECT
+public:
+    QUrl opened;
+public slots:
+    void capture(const QUrl& url) { opened = url; }
+};
+#include "update_checker_test.moc"
+#endif
 #include <QEventLoop>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -48,8 +61,11 @@ void verify(const QByteArray& httpStatus, const QByteArray& body,
         ++requests;
         QObject::connect(socket, &QTcpSocket::readyRead, socket, [socket, &response] {
             if (!socket->peek(socket->bytesAvailable()).contains("\r\n\r\n")) return;
-            socket->readAll();
-            socket->write(response);
+            const auto request = socket->readAll();
+            if (request.startsWith("GET /latest.json "))
+                socket->write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            else
+                socket->write(response);
             socket->disconnectFromHost();
         });
     });
@@ -65,13 +81,13 @@ void verify(const QByteArray& httpStatus, const QByteArray& body,
     checker.check();
     loop.exec();
     const QString expectedNotes = expectedUrl.isEmpty() ? QString() : QStringLiteral("Testing release.");
-    if (checker.checking() || requests != 1 || checker.status() != expectedStatus
-        || checker.releaseUrl() != expectedUrl || checker.releaseNotes() != expectedNotes) {
+    if (checker.checking() || requests != 2 || checker.status() != expectedStatus
+        || checker.releaseUrl() != (httpStatus != "200 OK" || expectedStatus.startsWith("无法识别") ? QUrl("https://github.com/yanke1311/Musea/releases/latest") : expectedUrl) || checker.releaseNotes() != expectedNotes) {
         qFatal("unexpected update result: %s (%s)", qPrintable(checker.status()), qPrintable(checker.releaseUrl().toString()));
     }
 }
 
-#if defined(Q_OS_WIN)
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
 void verifyDownload(const QString& installerPath) {
     QFile installer(installerPath);
     if (!installerPath.isEmpty() && !installer.open(QIODevice::ReadOnly))
@@ -80,9 +96,9 @@ void verifyDownload(const QString& installerPath) {
     QTcpServer server;
     if (!server.listen(QHostAddress::LocalHost)) qFatal("could not start the download fixture");
     const auto origin = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
-    const auto asset = QStringLiteral("/yanke1311/Musea/releases/download/v1.10.0/") + installers.first();
+    const auto asset = QStringLiteral("/yanke1311/Musea/releases/download/v1.10.0/") + installers.at(nativeInstaller());
     const auto document = release(QStringLiteral("v1.10.0"), {QJsonObject{
-        {"name", installers.first()}, {"state", "uploaded"}, {"size", payload.size()},
+        {"name", installers.at(nativeInstaller())}, {"state", "uploaded"}, {"size", payload.size()},
         {"browser_download_url", origin + asset},
         {"digest", QStringLiteral("sha256:") + QString::fromLatin1(QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex())}}});
     int downloads = 0;
@@ -120,21 +136,37 @@ void verifyDownload(const QString& installerPath) {
     checker.download();
     wait(QStringLiteral("ready"));
     if (!sawProgress || checker.progress() != 1) qFatal("download progress did not reach completion");
+#ifdef Q_OS_MACOS
+    DiskImageHandler handler;
+    QDesktopServices::setUrlHandler("file", &handler, "capture");
+    checker.install();
+    QDesktopServices::unsetUrlHandler("file");
+    QFile image(handler.opened.toLocalFile());
+    if (handler.opened.fileName() != installers.at(nativeInstaller()) ||
+        !image.open(QIODevice::ReadOnly) || image.readAll() != payload)
+        qFatal("expected the verified native DMG");
+#else
     if (!installerPath.isEmpty()) {
         checker.install();
         wait(QStringLiteral("installing"));
         wait(QString(), 90000);
         if (checker.status() != QStringLiteral("安装完成。")) qFatal("installer did not complete");
     }
+#endif
 }
 #endif
 }
 
 int main(int argc, char** argv) {
+#ifdef Q_OS_MACOS
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+    QGuiApplication app(argc, argv);
+#else
     QCoreApplication app(argc, argv);
+#endif
     const QUrl releasePage(QStringLiteral("https://github.com/yanke1311/Musea/releases/tag/v1.10.0"));
     const auto available = QStringLiteral("发现新版本 1.10.0。");
-    const auto missing = QStringLiteral("发现新版本 1.10.0，暂未提供本平台安装包，可前往下载页查看。");
+    const auto missing = QStringLiteral("发现新版本 1.10.0，请前往下载页查看本平台安装包。");
     for (qsizetype index = 0; index < installers.size(); ++index) {
         const QJsonObject asset{{"name", installers.at(index)}, {"state", "uploaded"}};
         verify("200 OK", release("v1.10.0", {asset}), index == nativeInstaller() ? available : missing, releasePage);
@@ -148,7 +180,7 @@ int main(int argc, char** argv) {
     verify("200 OK", release("v1.10.0", {}, true), QStringLiteral("无法识别 GitHub 返回的正式版本。"));
     verify("404 Not Found", "{}", QStringLiteral("暂时没有可查询的公开正式版本。"));
     verify("500 Internal Server Error", "{}", QStringLiteral("无法连接 GitHub 检查更新，请稍后重试。"));
-#if defined(Q_OS_WIN)
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
     verifyDownload(app.arguments().value(1));
 #endif
     qInfo("Update checker verified against local HTTP responses.");

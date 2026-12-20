@@ -1780,7 +1780,7 @@ int main(int argc, char** argv) {
 
     QVariantMap initialProperties{{QStringLiteral("player"), QVariant::fromValue(&controller)},
                                   {QStringLiteral("configDir"), QUrl::fromLocalFile(configDir)}};
-    UpdateChecker updateChecker(app.applicationVersion());
+    UpdateChecker updateChecker(app.applicationVersion(), {}, cacheRoot.filePath("updates"));
     initialProperties.insert(QStringLiteral("updates"), QVariant::fromValue(static_cast<QObject*>(&updateChecker)));
     QQmlApplicationEngine engine;
     engine.setInitialProperties(initialProperties);

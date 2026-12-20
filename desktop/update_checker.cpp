@@ -1,39 +1,38 @@
 #include "update_checker.h"
-
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QNetworkReply>
-#include <QNetworkRequest>
-#include <QSysInfo>
-#include <QTimer>
-#include <QVersionNumber>
-#include <QCryptographicHash>
+#include <QtConcurrent>
 #include <QDir>
+#include <QDesktopServices>
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
-#include <QSaveFile>
+#include <QSysInfo>
+#include <QTimer>
 #include <QtEndian>
 
 namespace {
-constexpr auto releasePage = "https://github.com/yanke1311/Musea/releases/tag/";
+const QString latest = QStringLiteral("https://github.com/yanke1311/Musea/releases/latest");
 
-bool allowedDownload(const QUrl& url) {
-    const auto host = url.host();
-    return url.scheme() == QStringLiteral("https") && url.port(443) == 443 && url.userInfo().isEmpty()
-        && (host == QStringLiteral("github.com") || host == QStringLiteral("release-assets.githubusercontent.com")
-            || host == QStringLiteral("objects.githubusercontent.com"));
+std::string platform() {
+#if defined(Q_OS_WIN)
+    return "windows-x64-setup.exe";
+#elif defined(Q_OS_MACOS)
+    return QSysInfo::currentCpuArchitecture() == "arm64" ? "macos-arm64.dmg" : "macos-x64.dmg";
+#else
+    return "linux-x64.tar.gz";
+#endif
+}
+
+QString text(const rust::String& value) {
+    return QString::fromUtf8(value.data(), value.size());
 }
 }
 
-UpdateChecker::UpdateChecker(const QString& currentVersion, const QUrl& endpoint)
-    : currentVersion_(currentVersion), endpoint_(endpoint) {}
+UpdateChecker::UpdateChecker(const QString& version, const QUrl& endpoint, const QString& cache)
+    : currentVersion_(version), endpoint_(endpoint), cache_(cache) {}
 
 void UpdateChecker::check() {
-    if (checking_ || phase_ == QStringLiteral("downloading") || phase_ == QStringLiteral("installing")) return;
+    if (checking_ || phase_ == "downloading" || phase_ == "installing") return;
     phase_.clear();
-    assetUrl_.clear();
     staging_.reset();
     checking_ = true;
     status_ = QStringLiteral("正在检查更新…");
@@ -41,152 +40,106 @@ void UpdateChecker::check() {
     releaseUrl_.clear();
     emit statusChanged();
 
-    QNetworkRequest request(endpoint_);
-    request.setRawHeader("Accept", "application/vnd.github+json");
-    request.setRawHeader("User-Agent", "Musea/" + currentVersion_.toLatin1());
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
-    auto* reply = network_.get(request);
-    QTimer::singleShot(12000, reply, [reply] {
-        if (reply->isRunning()) reply->abort();
-    });
-    connect(reply, &QNetworkReply::finished, this, [this, reply] {
-        reply->deleteLater();
-        handleReply(reply);
-    });
-}
-
-void UpdateChecker::handleReply(QNetworkReply* reply) {
-    const auto httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    if (httpStatus == 404) {
-        finish(QStringLiteral("暂时没有可查询的公开正式版本。"));
-        return;
-    }
-    if (reply->error() != QNetworkReply::NoError || httpStatus != 200) {
-        finish(QStringLiteral("无法连接 GitHub 检查更新，请稍后重试。"));
-        return;
-    }
-
-    const auto release = QJsonDocument::fromJson(reply->readAll()).object();
-    const auto tag = release.value(QStringLiteral("tag_name")).toString();
-    const auto versionText = tag.mid(1);
-    const auto version = QVersionNumber::fromString(versionText);
-    if (release.value(QStringLiteral("draft")).toBool(true)
-        || release.value(QStringLiteral("prerelease")).toBool(true)
-        || !tag.startsWith(QLatin1Char('v')) || version.segmentCount() != 3 || version.toString() != versionText) {
-        finish(QStringLiteral("无法识别 GitHub 返回的正式版本。"));
-        return;
-    }
-    if (version <= QVersionNumber::fromString(currentVersion_)) {
-        finish(QStringLiteral("当前已是最新版本。"));
-        return;
-    }
-
-    // 与打包产物命名对齐（packaging/）：按当前平台匹配安装包资产。
-    QString installer;
-#if defined(Q_OS_WIN)
-    installer = QStringLiteral("Musea-%1-windows-x64-setup.exe").arg(versionText);
-#elif defined(Q_OS_MACOS)
-    const auto arch = QSysInfo::currentCpuArchitecture() == QStringLiteral("arm64")
-        ? QStringLiteral("arm64") : QStringLiteral("x64");
-    installer = QStringLiteral("Musea-%1-macos-%2.dmg").arg(versionText, arch);
-#else
-    installer = QStringLiteral("Musea-%1-linux-x64.tar.gz").arg(versionText);
-#endif
-    for (const auto& asset : release.value(QStringLiteral("assets")).toArray()) {
-        const auto file = asset.toObject();
-        if (file.value(QStringLiteral("name")).toString() == installer
-            && file.value(QStringLiteral("state")).toString() == QStringLiteral("uploaded")) {
-#if defined(Q_OS_WIN)
-            const auto url = QUrl(file.value(QStringLiteral("browser_download_url")).toString());
-            const auto path = QStringLiteral("/yanke1311/Musea/releases/download/%1/%2").arg(tag, installer);
-            const bool fixture = endpoint_.scheme() == QStringLiteral("http")
-                && endpoint_.host() == QStringLiteral("127.0.0.1")
-                && url.scheme() == endpoint_.scheme() && url.host() == endpoint_.host() && url.port() == endpoint_.port();
-            assetSize_ = file.value(QStringLiteral("size")).toInteger();
-            if (assetSize_ > 0 && assetSize_ <= 1024LL * 1024 * 1024 && url.path() == path
-                && (fixture || (allowedDownload(url) && url.host() == QStringLiteral("github.com")))) {
-                assetUrl_ = url;
-                installerName_ = installer;
-                const auto digest = file.value(QStringLiteral("digest")).toString().toLatin1();
-                expectedDigest_ = digest.startsWith("sha256:") ? digest.mid(7).toLower() : QByteArray();
-                phase_ = QStringLiteral("available");
-            }
-#endif
-            finish(QStringLiteral("发现新版本 %1。").arg(versionText), QUrl(QString::fromLatin1(releasePage) + tag),
-                   release.value(QStringLiteral("body")).toString().trimmed().left(500));
+    using Result = std::pair<musea::UpdateInfo, QString>;
+    auto* watcher = new QFutureWatcher<Result>(this);
+    connect(watcher, &QFutureWatcher<Result>::finished, this, [this, watcher] {
+        watcher->deleteLater();
+        auto [info, error] = watcher->result();
+        if (!error.isEmpty()) {
+            finish(error, QUrl(latest));
             return;
         }
-    }
-    // 本平台资产暂缺时仍提示新版本，并给出发布页链接供手动下载。
-    finish(QStringLiteral("发现新版本 %1，暂未提供本平台安装包，可前往下载页查看。").arg(versionText),
-           QUrl(QString::fromLatin1(releasePage) + tag),
-           release.value(QStringLiteral("body")).toString().trimmed().left(500));
+        if (info.version.empty()) {
+            finish(QStringLiteral("当前已是最新版本。"));
+            return;
+        }
+        info_ = std::move(info);
+        const auto version = text(info_.version);
+        const auto page = QUrl(QStringLiteral("https://github.com/yanke1311/Musea/releases/tag/v") + version);
+        auto message = QStringLiteral("发现新版本 %1。").arg(version);
+        if (info_.name.empty())
+            message = QStringLiteral("发现新版本 %1，请前往下载页查看本平台安装包。").arg(version);
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+        if (info_.size > 0) phase_ = QStringLiteral("available");
+#endif
+        finish(message, page, text(info_.notes));
+    });
+    watcher->setFuture(QtConcurrent::run([version = currentVersion_.toStdString(), url = endpoint_.toString().toStdString()]() -> Result {
+        try {
+            return {musea::check_update(version, platform(), url), QString()};
+        } catch (const std::exception& e) {
+            return {musea::UpdateInfo{}, QString::fromUtf8(e.what())};
+        }
+    }));
 }
 
 void UpdateChecker::download() {
-    if (checking_ || assetUrl_.isEmpty()
-        || (phase_ != QStringLiteral("available") && phase_ != QStringLiteral("failed"))) return;
-    staging_ = std::make_unique<QTemporaryDir>(QDir::temp().filePath(QStringLiteral("Musea-update-XXXXXX")));
-    auto file = std::make_shared<QSaveFile>(staging_->filePath(installerName_));
-    auto fail = [this] {
+    if (checking_ || (phase_ != "available" && phase_ != "failed")) return;
+    if (!staging_) staging_ = std::make_unique<QTemporaryDir>(QDir::temp().filePath("Musea-update-XXXXXX"));
+    const auto dir = cache_.isEmpty() ? staging_->path() : cache_;
+    if (!staging_->isValid() || !QDir().mkpath(dir)) {
         staging_.reset();
         phase_ = QStringLiteral("failed");
-        status_ = QStringLiteral("下载失败，请点击重试。");
+        status_ = QStringLiteral("无法创建更新目录，请检查磁盘空间和目录权限。");
         emit statusChanged();
-    };
-    if (!staging_->isValid() || !file->open(QIODevice::WriteOnly)) {
-        fail();
         return;
     }
+    installerName_ = text(info_.name);
+    const auto part = QDir(dir).filePath(installerName_ + ".part");
+    const auto target = staging_->filePath(installerName_);
     phase_ = QStringLiteral("downloading");
-    status_ = QStringLiteral("正在下载更新…");
+    status_ = QStringLiteral("正在下载并校验更新…");
     progress_ = 0;
     emit progressChanged();
     emit statusChanged();
-    QNetworkRequest request(assetUrl_);
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::UserVerifiedRedirectPolicy);
-    request.setTransferTimeout(30000);
-    auto* reply = network_.get(request);
-    reply->setReadBufferSize(256 * 1024);
-    auto hash = std::make_shared<QCryptographicHash>(QCryptographicHash::Sha256);
-    auto consume = [this, reply, file, hash] {
-        const auto bytes = reply->readAll();
-        if (file->size() + bytes.size() > assetSize_ || file->write(bytes) != bytes.size()) return false;
-        hash->addData(bytes);
-        progress_ = double(file->size()) / double(assetSize_);
+
+    auto* watcher = new QFutureWatcher<QString>(this);
+    auto* timer = new QTimer(watcher);
+    connect(timer, &QTimer::timeout, this, [this, part] {
+        progress_ = qMin(0.99, double(QFileInfo(part).size()) / info_.size);
         emit progressChanged();
-        return true;
-    };
-    connect(reply, &QNetworkReply::redirected, this, [reply](const QUrl& url) {
-        if (allowedDownload(url)) emit reply->redirectAllowed();
-        else reply->abort();
     });
-    connect(reply, &QIODevice::readyRead, this, [reply, consume] {
-        if (!consume()) reply->abort();
-    });
-    connect(reply, &QNetworkReply::finished, this, [this, reply, file, hash, consume, fail] {
-        reply->deleteLater();
-        if (reply->error() != QNetworkReply::NoError
-            || reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200
-            || !consume() || file->size() != assetSize_
-            || (!expectedDigest_.isEmpty() && hash->result().toHex() != expectedDigest_)
-            || !file->commit()) {
-            if (file->isOpen()) {
-                file->cancelWriting();
-                file->commit();
-            }
-            fail();
-            return;
+    timer->start(200);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, timer] {
+        timer->stop();
+        watcher->deleteLater();
+        const auto error = watcher->result();
+        if (error.isEmpty()) {
+            phase_ = QStringLiteral("ready");
+            status_ = QStringLiteral("下载完成，可以安装。");
+            progress_ = 1;
+            emit progressChanged();
+        } else {
+            phase_ = QStringLiteral("failed");
+            status_ = error;
         }
-        phase_ = QStringLiteral("ready");
-        status_ = QStringLiteral("下载完成，可以安装。");
         emit statusChanged();
     });
+    watcher->setFuture(QtConcurrent::run([info = info_, part, target, url = endpoint_.toString().toStdString()] {
+        try {
+            musea::download_update(info, part.toStdString(), url);
+            if (!QFile::rename(part, target)) return QStringLiteral("无法保存安装包，请检查临时目录权限。");
+            return QString();
+        } catch (const std::exception& e) {
+            return QString::fromUtf8(e.what());
+        }
+    }));
 }
 
 void UpdateChecker::install() {
-#if defined(Q_OS_WIN)
     if (phase_ != QStringLiteral("ready") || !staging_) return;
+#if defined(Q_OS_MACOS)
+    const auto path = staging_->filePath(installerName_);
+    if (!QFileInfo::exists(path)) {
+        phase_ = QStringLiteral("failed");
+        status_ = QStringLiteral("安装包已移除，请重新下载。");
+    } else if (QDesktopServices::openUrl(QUrl::fromLocalFile(path))) {
+        status_ = QStringLiteral("请在打开的磁盘映像中将 Musea 拖入“应用程序”文件夹。");
+    } else {
+        status_ = QStringLiteral("无法打开磁盘映像，请重试或打开下载页。");
+    }
+    emit statusChanged();
+#elif defined(Q_OS_WIN)
     auto path = QDir::toNativeSeparators(staging_->filePath(installerName_));
     path.replace(QLatin1Char('\''), QStringLiteral("''"));
     // Inno Setup handles closing the running app when it needs to replace its files.

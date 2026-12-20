@@ -238,6 +238,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
@@ -260,13 +261,16 @@ jobs:
           for asset in "${assets[@]}"; do
             test -s "$asset"
           done
+          gh api --method POST "repos/$GH_REPO/releases/generate-notes" -f tag_name="$RELEASE_TAG" --jq .body > notes.md
+          python3 packaging/release_manifest.py "$RELEASE_TAG" notes.md "${assets[@]}" > dist/latest.json
+          assets+=(dist/latest.json)
           if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft); then
             if [[ "$draft" != true ]]; then
               echo "Release $RELEASE_TAG is already published."
               exit 0
             fi
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-            gh release edit "$RELEASE_TAG" --draft=false --prerelease=false
+            gh release edit "$RELEASE_TAG" --notes-file notes.md --draft=false --prerelease=false
           else
-            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --generate-notes
+            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --notes-file notes.md
           fi
