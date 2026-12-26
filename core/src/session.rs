@@ -150,7 +150,7 @@ impl Session {
         }
     }
 
-    fn is_current(&self, session: u64) -> bool {
+    pub(crate) fn is_current(&self, session: u64) -> bool {
         session != 0 && self.current.is_some() && self.session == session
     }
 

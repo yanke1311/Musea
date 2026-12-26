@@ -17,7 +17,14 @@ MuseaDialog {
     }
     preferredWidth: 960
     height: parent ? Math.min(620, parent.height - 32) : 620
-    padding: 0
+    // 内容贴边铺满，但为外框边线留出同样的宽度，避免左右与底部的边框被内容背景盖住。
+    readonly property int frame: 1
+    topPadding: 0
+    leftPadding: frame
+    rightPadding: frame
+    bottomPadding: frame
+    headerTopPadding: 12
+    headerBottomPadding: 12
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
     focusTarget: categoryRail.itemAt(section)
     property int section: 0
@@ -247,7 +254,7 @@ MuseaDialog {
             Layout.preferredWidth: dialog.width < 570 ? 102 : 186
             Layout.fillHeight: true
             color: theme.bgInset
-            bottomLeftRadius: theme.radiusLg
+            bottomLeftRadius: theme.radiusLg - dialog.frame
             ColumnLayout {
                 anchors.fill: parent
                 anchors.margins: 10
@@ -301,7 +308,7 @@ MuseaDialog {
             Layout.fillWidth: true
             Layout.fillHeight: true
             color: theme.bgWindow
-            bottomRightRadius: theme.radiusLg
+            bottomRightRadius: theme.radiusLg - dialog.frame
             ScrollView {
                 id: paneScroll
                 anchors.fill: parent

@@ -48,27 +48,68 @@ struct Page {
     duration: Option<u32>,
 }
 
+/// 同一音轨（同一媒体资源）的候选地址，按优先级排序。
+/// 断流续传只能在同一分组内进行：不同音轨即使码率相同也可能是不同的字节流。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioTrack {
+    pub id: Option<u64>,
+    pub bandwidth: u64,
+    pub codecs: Option<String>,
+    pub urls: Vec<Url>,
+}
+
 #[derive(Deserialize)]
 struct PlayData { dash: Option<Dash> }
 #[derive(Deserialize)]
 struct Dash { audio: Option<Vec<Audio>> }
 #[derive(Deserialize)]
 struct Audio {
+    // id 与 codecs 只用于诊断，缺失不影响解析。
+    #[serde(default)]
+    id: Option<u64>,
     bandwidth: u64,
+    #[serde(default)]
+    codecs: Option<String>,
     // B 站 playurl 新版会同时返回 baseUrl 与 base_url，两个键都声明为可选，
     // 避免 serde 因 alias 撞键而报 duplicate field。
     base_url: Option<String>,
     #[serde(rename = "baseUrl")]
     base_url_camel: Option<String>,
+    // 备用地址元素偶有 null，用 Value 逐个取字符串，避免整个响应解析失败。
+    #[serde(default)]
+    backup_url: Option<Vec<serde_json::Value>>,
+    #[serde(rename = "backupUrl", default)]
+    backup_url_camel: Option<Vec<serde_json::Value>>,
 }
 
-impl Audio {
-    /// 优先 snake_case，其次 camelCase；空值视为无音轨。
-    fn url(&self) -> Option<&str> {
-        self.base_url
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.base_url_camel.as_deref().filter(|s| !s.is_empty()))
+impl AudioTrack {
+    /// 把一条音轨整理成去重、校验、排序后的候选列表；没有任何可用地址时返回 None。
+    fn from_audio(audio: Audio) -> Option<Self> {
+        let mut urls: Vec<(Url, bool)> = Vec::new();
+        let mut push = |raw: &str, backup: bool| {
+            let Ok(url) = Url::parse(raw) else { return };
+            if allowed_media(&url) && !urls.iter().any(|(seen, _)| *seen == url) {
+                urls.push((url, backup));
+            }
+        };
+        // 主地址 snake_case 优先、其次 camelCase；空串视为没有。
+        for raw in [&audio.base_url, &audio.base_url_camel].into_iter().flatten() {
+            push(raw, false);
+        }
+        for list in [&audio.backup_url, &audio.backup_url_camel].into_iter().flatten() {
+            for raw in list.iter().filter_map(|value| value.as_str()) {
+                push(raw, true);
+            }
+        }
+        if urls.is_empty() { return None; }
+        // 普通 CDN 节点比 mcdn 对等节点稳定，主地址先于备用地址；同级保持接口顺序。
+        urls.sort_by_key(|(url, backup)| (is_peer_node(url), *backup));
+        Some(AudioTrack {
+            id: audio.id,
+            bandwidth: audio.bandwidth,
+            codecs: audio.codecs,
+            urls: urls.into_iter().map(|(url, _)| url).collect(),
+        })
     }
 }
 
@@ -91,23 +132,24 @@ pub fn parse_view(json: &str) -> Result<(TrackMeta, Vec<PartInfo>), Error> {
     Ok((meta, pages))
 }
 
-/// 把 playurl JSON 解析为可用的音轨 URL 列表（仅 HTTPS 且域名在白名单内），按带宽升序。
+/// 把 playurl JSON 解析为音轨列表（仅 HTTPS 且域名在白名单内），按带宽升序。
 /// 低清晰度音源往往更稳定：访客从高带宽轨道起步容易因 mcdn 节点限速而缓冲失败，
-/// 因此按带宽降序保留全部候选，由调用方优先取最低带宽（`next_back` 反转为 `next`）。
-pub fn parse_audio(json: &str) -> Result<Vec<(u64, Url)>, Error> {
+/// 因此保留全部音轨并按带宽升序，由调用方优先取最低带宽（`next`）。
+/// 每条音轨内保留主地址与备用地址的分组关系，供代理换节点与断流续传使用。
+pub fn parse_audio(json: &str) -> Result<Vec<AudioTrack>, Error> {
     let envelope: Envelope<PlayData> = serde_json::from_str(json).map_err(|e| Error::Internal(e.to_string()))?;
     if envelope.code != 0 {
         return Err(Error::Platform(envelope.code, envelope.message));
     }
     let data = envelope.data.ok_or(Error::NoData)?;
-    let mut tracks: Vec<(u64, Url)> = data
+    let mut tracks: Vec<AudioTrack> = data
         .dash
         .and_then(|d| d.audio)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|a| a.url().and_then(|s| Url::parse(s).ok()).filter(|u| allowed_media(u)).map(|u| (a.bandwidth, u)))
+        .filter_map(AudioTrack::from_audio)
         .collect();
-    tracks.sort_by_key(|(b, _)| *b);
+    tracks.sort_by_key(|track| track.bandwidth);
     Ok(tracks)
 }
 
@@ -119,6 +161,11 @@ pub fn allowed_media(url: &Url) -> bool {
                 host == *domain || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.'))
             })
         })
+}
+
+/// mcdn 对等节点偶发限速或不稳定，只作为候选列表的后备。
+fn is_peer_node(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| host.contains("mcdn"))
 }
 
 /// Android can decode a standalone DASH video track alongside the existing audio clock.
@@ -136,7 +183,7 @@ pub fn select_dash_video(data: &serde_json::Value) -> Result<Vec<Url>, Error> {
                 .filter_map(|raw| Url::parse(raw).ok())
                 .filter(allowed_media)
                 .collect();
-            urls.sort_by_key(|url| url.host_str().is_some_and(|host| host.contains("mcdn")));
+            urls.sort_by_key(is_peer_node);
             urls.dedup();
             (!urls.is_empty()).then_some((height.abs_diff(480), urls))
         })
@@ -184,19 +231,24 @@ where
     parse_view(&body)
 }
 
-pub fn fetch_audio<F>(get: F, bvid: &str, cid: u64) -> Result<Url, Error>
+/// 播放地址接口的路径与请求参数：正常加载与自动恢复刷新共用同一份定义。
+pub const PLAY_URL_PATH: &str = "/x/player/playurl";
+
+pub fn play_url_params(bvid: &str, cid: u64) -> [(&'static str, String); 3] {
+    [("bvid", bvid.to_owned()), ("cid", cid.to_string()), ("fnval", "16".to_owned())]
+}
+
+/// 请求播放地址，返回按优先级排列的全部音轨；一个可用音轨都没有时返回 `NoAudio`。
+pub fn fetch_audio<F>(get: F, bvid: &str, cid: u64) -> Result<Vec<AudioTrack>, Error>
 where
     F: FnOnce(&str, &[(&str, &str)]) -> Result<String, Error>,
 {
-    let body = get(
-        "/x/player/playurl",
-        &[("bvid", bvid), ("cid", &cid.to_string()), ("fnval", "16")],
-    )?;
-    parse_audio(&body)?
-        .into_iter()
-        .next()
-        .map(|(_, url)| url)
-        .ok_or(Error::NoAudio)
+    let params = play_url_params(bvid, cid);
+    let params: [(&str, &str); 3] = params.each_ref().map(|(name, value)| (*name, value.as_str()));
+    let body = get(PLAY_URL_PATH, &params)?;
+    let tracks = parse_audio(&body)?;
+    if tracks.is_empty() { return Err(Error::NoAudio); }
+    Ok(tracks)
 }
 
 #[cfg(test)]
@@ -233,8 +285,8 @@ mod tests {
     fn selects_lowest_bandwidth_https_audio() {
         let tracks = parse_audio(PLAY_OK).unwrap();
         assert_eq!(tracks.len(), 2);
-        let best = fetch_audio(|_path, _| Ok(PLAY_OK.into()), "BV1", 1).unwrap();
-        assert_eq!(best.host_str(), Some("upos-sz-mirrorali.bilivideo.com"));
+        let plan = fetch_audio(|_path, _| Ok(PLAY_OK.into()), "BV1", 1).unwrap();
+        assert_eq!(plan[0].urls[0].host_str(), Some("upos-sz-mirrorali.bilivideo.com"));
     }
 
     #[test]
@@ -275,14 +327,14 @@ mod tests {
     #[test]
     fn accepts_both_url_key_spellings_from_real_api() {
         // B 站新版 playurl 同时在同一个音轨对象里返回 baseUrl 与 base_url，
-        // serde 不应因撞键报 duplicate field，且应取 snake_case 的值。
+        // serde 不应因撞键报 duplicate field，且应取 snake_case 的值作为首选。
         let json = r#"{"code":0,"data":{"dash":{"audio":[
             {"bandwidth":65536,"baseUrl":"https://upos-sz-mirrorali.bilivideo.com/old.m4s",
              "base_url":"https://upos-sz-mirrorali.bilivideo.com/new.m4s"}
         ]}}}"#;
         let tracks = parse_audio(json).unwrap();
         assert_eq!(tracks.len(), 1);
-        assert_eq!(tracks[0].1.as_str(), "https://upos-sz-mirrorali.bilivideo.com/new.m4s");
+        assert_eq!(tracks[0].urls[0].as_str(), "https://upos-sz-mirrorali.bilivideo.com/new.m4s");
     }
 
     #[test]
@@ -296,6 +348,57 @@ mod tests {
             {"bandwidth":1,"baseUrl":"https://cdn.bilivideo.cn/a.m4s","base_url":""}
         ]}}}"#;
         // snake 为空时应回落到 camelCase
-        assert_eq!(parse_audio(empty_snake).unwrap()[0].1.as_str(), "https://cdn.bilivideo.cn/a.m4s");
+        assert_eq!(parse_audio(empty_snake).unwrap()[0].urls[0].as_str(), "https://cdn.bilivideo.cn/a.m4s");
+    }
+
+    fn audio_json(track: &str) -> String {
+        format!(r#"{{"code":0,"data":{{"dash":{{"audio":[{track}]}}}}}}"#)
+    }
+    fn hosts(track: &AudioTrack) -> Vec<&str> {
+        track.urls.iter().filter_map(|url| url.host_str()).collect()
+    }
+
+    #[test]
+    fn keeps_every_backup_and_prefers_regular_cdn_then_primary() {
+        // S02 + S07 + S04：主/备用、驼峰/下划线都保留；普通 CDN 优先于 mcdn。
+        let json = audio_json(r#"{"id":30280,"bandwidth":192000,"codecs":"mp4a.40.2",
+            "baseUrl":"https://mcdn.bilivideo.cn/camel-primary.m4s","base_url":"https://a.bilivideo.com/primary.m4s",
+            "backupUrl":["https://b.bilivideo.cn/camel-backup.m4s"],"backup_url":["https://mcdn.bilivideo.com/peer.m4s","https://c.bilivideo.com/snake-backup.m4s"]}"#);
+        let tracks = parse_audio(&json).unwrap();
+        assert_eq!(tracks.len(), 1);
+        let track = &tracks[0];
+        assert_eq!((track.id, track.bandwidth, track.codecs.as_deref()), (Some(30280), 192000, Some("mp4a.40.2")));
+        // 普通主地址 → 普通备用（snake 先于 camel）→ mcdn 主地址 → mcdn 备用
+        assert_eq!(hosts(track), ["a.bilivideo.com", "c.bilivideo.com", "b.bilivideo.cn", "mcdn.bilivideo.cn", "mcdn.bilivideo.com"]);
+    }
+
+    #[test]
+    fn keeps_track_when_primary_is_invalid_but_backup_works() {
+        // S03：主地址不在白名单，备用地址有效，音轨仍然可用。
+        let json = audio_json(r#"{"bandwidth":1,"baseUrl":"https://evil.example/a.m4s",
+            "base_url":"","backup_url":[null,"https://","https://cdn.bilivideo.com/ok.m4s"]}"#);
+        let tracks = parse_audio(&json).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].urls[0].host_str(), Some("cdn.bilivideo.com"));
+    }
+
+    #[test]
+    fn dedups_identical_addresses() {
+        // S05：两种拼写的键常返回同一个地址，去重后只保留一个。
+        let json = audio_json(r#"{"bandwidth":1,"baseUrl":"https://cdn.bilivideo.com/a.m4s",
+            "base_url":"https://cdn.bilivideo.com/a.m4s","backup_url":["https://cdn.bilivideo.com/a.m4s"]}"#);
+        assert_eq!(parse_audio(&json).unwrap()[0].urls.len(), 1);
+    }
+
+    #[test]
+    fn orders_tracks_by_bandwidth_and_drops_unusable_ones() {
+        // S08 + S09 + S06：多码率保持低码率优先；全部地址非法的音轨被丢弃，全空时返回 NoAudio。
+        let json = audio_json(r#"{"bandwidth":300000,"baseUrl":"https://high.bilivideo.com/h.m4s"},
+            {"bandwidth":64000,"baseUrl":"https://low.bilivideo.com/l.m4s"},
+            {"bandwidth":132000,"baseUrl":"http://insecure.bilivideo.com/x.m4s","backup_url":["https://user@cdn.bilivideo.com/y.m4s"]}"#);
+        let tracks = parse_audio(&json).unwrap();
+        assert_eq!(tracks.iter().map(|track| track.bandwidth).collect::<Vec<_>>(), [64000, 300000]);
+        let all_bad = audio_json(r#"{"bandwidth":1,"baseUrl":"https://evil.example/a.m4s"}"#);
+        assert_eq!(fetch_audio(|_, _| Ok(all_bad), "BV1", 1), Err(Error::NoAudio));
     }
 }

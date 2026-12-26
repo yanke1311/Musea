@@ -14,6 +14,9 @@ Dialog {
     property Item focusTarget: null
     property Item returnFocus: null
     property int returnFocusReason: Qt.OtherFocusReason
+    /// 标题栏上下留白可按弹窗单独配置；默认值保持其他弹窗现有外观。
+    property int headerTopPadding: 17
+    property int headerBottomPadding: 0
     signal submitted()
     Theme { id: theme }
 
@@ -42,7 +45,8 @@ Dialog {
     background: Rectangle { radius: 16; color: theme.bgContent; border.color: theme.divider }
 
     header: Item {
-        implicitHeight: titleRow.implicitHeight + 17
+        // 按内容高度加上下留白计算，字体变大时不会裁切标题与关闭按钮。
+        implicitHeight: titleRow.implicitHeight + shell.headerTopPadding + shell.headerBottomPadding
         RowLayout {
             id: titleRow
             anchors.left: parent.left
@@ -50,7 +54,7 @@ Dialog {
             anchors.top: parent.top
             anchors.leftMargin: 22
             anchors.rightMargin: 16
-            anchors.topMargin: 17
+            anchors.topMargin: shell.headerTopPadding
             spacing: 10
             Rectangle {
                 visible: shell.symbol.length > 0

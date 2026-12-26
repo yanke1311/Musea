@@ -1004,6 +1004,7 @@ dependencies = [
  "axum",
  "cxx",
  "cxx-build",
+ "futures-core",
  "html-escape",
  "keyring",
  "qrcodegen",

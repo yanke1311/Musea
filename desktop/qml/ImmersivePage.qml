@@ -39,7 +39,7 @@ Item {
         const rows = controller.lyricRows
         if (index < 0 || index >= rows.length) return
         controller.seek(Math.max(0, rows[index].ms + ThemePalette.lyricOffsetMs))
-        if (resume && controller.media.playbackState !== MediaPlayer.PlayingState) controller.togglePlay()
+        if (resume && !controller.playIntent) controller.togglePlay()
         followCurrentLine()
     }
     property real discAngle: 0

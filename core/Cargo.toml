@@ -9,6 +9,8 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 axum = "0.8"
 cxx = "1"
+# 已作为 axum/reqwest 的间接依赖在编译；代理续传流需要 Stream trait。
+futures-core = "0.3"
 html-escape = "0.2"
 ring = "0.17"
 qrcodegen = "1.8.0"

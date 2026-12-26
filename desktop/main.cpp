@@ -9,6 +9,7 @@
 #include <QAudioOutput>
 #include <QBuffer>
 #include <QCoreApplication>
+#include <QDeadlineTimer>
 #include <QElapsedTimer>
 #include <QDeadlineTimer>
 #include <QDir>
@@ -86,6 +87,9 @@ struct PlayInfo {
     quint64 firstCid = 0;
     bool hasNext = false;
     bool hasPrevious = false;
+    /// 这次加载来自自动恢复：沿用用户的播放/暂停意图，并先停在断点。
+    bool recovering = false;
+    QDeadlineTimer recoveryDeadline;
 };
 Q_DECLARE_METATYPE(PlayInfo)
 
@@ -160,6 +164,8 @@ PlayInfo toPlayInfo(const musea::Playback& p) {
     info.firstCid = p.first_cid;
     info.hasNext = p.has_next;
     info.hasPrevious = p.has_previous;
+    info.recovering = p.recovering;
+    if (p.recovering) info.recoveryDeadline.setRemainingTime(p.recovery_remaining_ms, Qt::PreciseTimer);
     return info;
 }
 
@@ -425,16 +431,20 @@ public slots:
     void retry() { callPlayback([this] { return (*library_)->retry(); }); }
     void refreshPlayback() { callPlayback([this] { return (*library_)->playback(); }); }
     void reportReady(quint64 session) { callPlayback([this, session] { return (*library_)->report_ready(session); }); }
-    void reportFailed(quint64 session, const QString& reason) {
+    /// 播放器出错。`kind` 是 QMediaPlayer::Error；`position` 是界面内存里最后有效的播放位置；
+    /// `generation` 是界面发出这份报告时的取消代次。
+    void reportFailure(quint64 session, int kind, const QString& reason, quint64 position, quint64 generation) {
         const QByteArray bytes = reason.toUtf8();
-        callPlayback([this, session, bytes] {
-            return (*library_)->report_failed(session, rust::Str(bytes.constData(), bytes.size()));
+        callPlayback([this, session, kind, bytes, position, generation] {
+            return (*library_)->report_failure(session, static_cast<uint8_t>(kind), rust::Str(bytes.constData(), bytes.size()), position, generation);
         });
     }
     void reportPause(quint64 session, bool paused) {
         callPlayback([this, session, paused] { return (*library_)->report_pause(session, paused); });
     }
-    void reportEnded(quint64 session) { callPlayback([this, session] { return (*library_)->report_ended(session); }); }
+    void reportEnded(quint64 session, quint64 position, quint64 duration, quint64 generation) {
+        callPlayback([this, session, position, duration, generation] { return (*library_)->report_ended(session, position, duration, generation); });
+    }
 
     void savePlaylist(const QString& name) {
         if (!library_) return;
@@ -491,6 +501,10 @@ public slots:
             }
             emit favoritesReady(rows, QString());
         } catch (const rust::Error& e) { emit favoritesReady(rows, qstr(e.what())); }
+    }
+    void saveSeek(quint64 session, quint64 ms) {
+        if (!library_) return;
+        try { (*library_)->save_seek(session, ms); } catch (const rust::Error&) {}
     }
     void setProgress(quint64 session, quint64 ms) {
         if (!library_) return;
@@ -696,6 +710,10 @@ class Controller final : public QObject {
     Q_PROPERTY(QString coverThumbnail MEMBER coverThumbnail_ NOTIFY displayChanged)
     Q_PROPERTY(bool playbackRestored MEMBER playbackRestored_ NOTIFY playbackRestoredChanged)
     Q_PROPERTY(QString message MEMBER message_ NOTIFY messageChanged)
+    Q_PROPERTY(QString loadingHint MEMBER loadingHint_ NOTIFY loadingHintChanged)
+    /// 播放按钮应显示的状态：出错待处理或恢复加载期间取用户的播放意图，其余时候取播放器的真实状态。
+    Q_PROPERTY(bool playIntent MEMBER playIntent_ NOTIFY playIntentChanged)
+    Q_PROPERTY(qint64 recoveryDuration MEMBER recoveryDuration_ NOTIFY recoveryDurationChanged)
     Q_PROPERTY(QString state MEMBER state_ NOTIFY stateChanged)
     Q_PROPERTY(bool busy MEMBER busy_ NOTIFY busyChanged)
     Q_PROPERTY(bool hasNext MEMBER hasNext_ NOTIFY navChanged)
@@ -710,6 +728,10 @@ public:
         : history_(QDir(configDir).filePath("home.ini"), QSettings::IniFormat), cache_(cacheDir), listeningLetters_(cache_), worker_(worker) {
         output_.setVolume(0.7f);
         progressClock_.start();
+        loadingHintTimer_.setSingleShot(true);
+        loadingHintTimer_.setInterval(800);
+        recoveryTimer_.setSingleShot(true);
+        recoveryTimer_.setTimerType(Qt::PreciseTimer);
         resetPlayer(0);
         const auto picks = cache_.loadSection(QStringLiteral("music-picks"));
         if (!picks.rows.isEmpty()) {
@@ -890,9 +912,17 @@ public:
         connect(this, &Controller::askRemove, worker, &RustWorker::remove, Qt::QueuedConnection);
         connect(this, &Controller::askRemoveDuplicates, worker, &RustWorker::removeDuplicates, Qt::QueuedConnection);
         connect(this, &Controller::askReportReady, worker, &RustWorker::reportReady, Qt::QueuedConnection);
-        connect(this, &Controller::askReportFailed, worker, &RustWorker::reportFailed, Qt::QueuedConnection);
+        connect(this, &Controller::askReportFailure, worker, &RustWorker::reportFailure, Qt::QueuedConnection);
         connect(this, &Controller::askReportPause, worker, &RustWorker::reportPause, Qt::QueuedConnection);
         connect(this, &Controller::askReportEnded, worker, &RustWorker::reportEnded, Qt::QueuedConnection);
+        connect(&loadingHintTimer_, &QTimer::timeout, this, [this] {
+            // 加载超过一小段时间仍未就绪：提示用户正在加载或恢复播放，而不只显示静止界面。
+            if (!readyReported_ && !installedSource_.isEmpty())
+                setLoadingHint(hintRecovering_ ? QStringLiteral("正在恢复播放…") : QStringLiteral("正在加载…"));
+        });
+        connect(&recoveryTimer_, &QTimer::timeout, this, [this] {
+            if (recovering_) reportPlayerFailure(QMediaPlayer::NetworkError, QStringLiteral("恢复播放超时"));
+        });
         connect(this, &Controller::askRefreshQueue, worker, &RustWorker::refreshQueue, Qt::QueuedConnection);
         connect(this, &Controller::askRefreshPlayback, worker, &RustWorker::refreshPlayback, Qt::QueuedConnection);
         connect(this, &Controller::askSavePlaylist, worker, &RustWorker::savePlaylist, Qt::QueuedConnection);
@@ -957,6 +987,7 @@ public:
             }
         });
         connect(this, &Controller::askSetProgress, worker, &RustWorker::setProgress, Qt::QueuedConnection);
+        connect(this, &Controller::askSaveSeek, worker, &RustWorker::saveSeek, Qt::QueuedConnection);
         connect(this, &Controller::askSetVolume, worker, &RustWorker::setVolume, Qt::QueuedConnection);
         connect(this, &Controller::askSetPlayOrder, worker, &RustWorker::setPlayOrder, Qt::QueuedConnection);
         connect(worker, &RustWorker::playOrderReady, this, [this](int order, bool hasNext, bool hasPrevious, const QString& error) {
@@ -980,6 +1011,7 @@ public:
     Q_INVOKABLE bool importLink(const QString& input) {
         const auto trimmed = input.trimmed();
         if (trimmed.isEmpty() || busy_) return false;
+        cancelPendingRecovery();
         setBusy(true);
         setMessage(QString());
         emit askImportLink(trimmed);
@@ -1133,9 +1165,10 @@ public:
         const auto cid = cidText.toULongLong();
         if (busy_ || bvid.isEmpty() || !cid || page < 1) return;
         if (bvid == currentBvid_ && cid == currentCid_) {
-            if (media_->playbackState() != QMediaPlayer::PlayingState) togglePlay();
+            if (!playIntent_) togglePlay();
             return;
         }
+        cancelPendingRecovery();
         if (const auto entry = queueModel_.entryIdForPart(bvid, cid)) {
             setBusy(true);
             setMessage({});
@@ -1153,6 +1186,7 @@ public:
 
     Q_INVOKABLE void playResult(const QString& bvid) {
         if (busy_ || bvid.isEmpty()) return;
+        cancelPendingRecovery();
         setBusy(true);
         setMessage({});
         emit askPlayResult(bvid);
@@ -1161,15 +1195,19 @@ public:
     Q_INVOKABLE void playRow(int row) {
         const quint64 id = queueModel_.entryIdAt(row);
         if (id == 0 || busy_) return;
+        cancelPendingRecovery();
         setBusy(true);
         emit askPlay(id);
     }
-    Q_INVOKABLE void next() { if (hasNext_ && !busy_) { setBusy(true); emit askNext(); } }
-    Q_INVOKABLE void previous() { if (hasPrevious_ && !busy_) { setBusy(true); emit askPrevious(); } }
-    Q_INVOKABLE void retry() { if (session_ != 0 && !busy_) { setBusy(true); emit askRetry(); } }
+    Q_INVOKABLE void next() { if (hasNext_ && !busy_) { cancelPendingRecovery(); setBusy(true); emit askNext(); } }
+    Q_INVOKABLE void previous() { if (hasPrevious_ && !busy_) { cancelPendingRecovery(); setBusy(true); emit askPrevious(); } }
+    /// 手动重试接管自动恢复：取消在途的取源，再从头开始一轮尝试。
+    Q_INVOKABLE void retry() { if (session_ != 0 && !busy_) { cancelPendingRecovery(); setBusy(true); emit askRetry(); } }
     Q_INVOKABLE void removeRow(int row) {
         const quint64 id = queueModel_.entryIdAt(row);
-        if (id != 0) emit askRemove(id);
+        if (id == 0) return;
+        if (id == entryId_) cancelPendingRecovery();
+        emit askRemove(id);
     }
     Q_INVOKABLE int currentQueueRow() const { return queueModel_.rowForEntry(entryId_); }
     Q_INVOKABLE void removeQueueDuplicates() {
@@ -1179,16 +1217,41 @@ public:
         emit askRemoveDuplicates();
     }
     Q_INVOKABLE void togglePlay() {
+        // 正在报告错误或恢复加载：按钮显示的是播放意图，点击就翻转它。用户此时选择暂停，
+        // 恢复完成后保持暂停，不能因为网络恢复又突然出声；不直接操作还在出错/加载中的播放器。
+        if (failurePending_ || recovering_) {
+            wantPlaying_ = !wantPlaying_;
+            updatePlayIntent();
+            return;
+        }
         // 重启恢复后播放器没有源：底栏「播放」必须让 Rust 重新取源并续播当前条目，
         // 只调本地 play() 对空播放器是无效操作。
         if (!media_->source().isEmpty()) {
-            if (media_->playbackState() == QMediaPlayer::PlayingState) media_->pause();
-            else media_->play();
+            wantPlaying_ = media_->playbackState() != QMediaPlayer::PlayingState;
+            if (wantPlaying_) media_->play();
+            else media_->pause();
             return;
         }
         if (entryId_ != 0 && !busy_) { setBusy(true); emit askPlay(entryId_); }
     }
-    Q_INVOKABLE void seek(qint64 position) { media_->setPosition(position); }
+    Q_INVOKABLE void seek(qint64 position) {
+        // 播放器出错或还在恢复加载：把拖动记为本次要恢复到的位置，就绪后从那里继续。
+        if (position < 0) return;
+        if (failurePending_ || recovering_) {
+            if (failurePending_) {
+                // 等失败报告返回，旧 session 可能已被替换。
+                pendingSeekMs_ = position;
+            } else {
+                pendingResumeMs_ = position;
+                lastValidPositionMs_ = static_cast<quint64>(position);
+                hasValidPosition_ = true;
+                emit askSaveSeek(installedSession_, lastValidPositionMs_);
+                finishRecovery();
+            }
+            return;
+        }
+        media_->setPosition(position);
+    }
     QObject* videoPreview() { return &videoPreview_; }
     Q_INVOKABLE void setVideoPreviewActive(bool active) {
         if (previewWanted_ == active) return;
@@ -1248,6 +1311,7 @@ public:
         bool valid = false;
         const auto cid = cidText.toULongLong(&valid);
         if (busy_ || bvid.isEmpty() || !valid) return;
+        cancelPendingRecovery();
         setBusy(true);
         setMessage({});
         emit askPlayFavorite(bvid, cid);
@@ -1255,6 +1319,7 @@ public:
 
     Q_INVOKABLE void playAllFavorites() {
         if (busy_ || favoriteRows_.isEmpty()) return;
+        cancelPendingRecovery();
         setBusy(true);
         setMessage({});
         emit askPlayAllFavorites();
@@ -1263,9 +1328,9 @@ public:
     void requestWorkerShutdown(QThread* thread) {
         const quint64 session = session_;
         const auto state = media_->playbackState();
-        const bool save = session != 0 && session == installedSession_ && readyReported_
-            && (state == QMediaPlayer::PlayingState || state == QMediaPlayer::PausedState)
-            && (pendingResumeMs_ == 0 || resumeApplied_);
+        cancelPendingRecovery();
+        const bool save = session != 0 && session == installedSession_ && positionTrusted()
+            && (state == QMediaPlayer::PlayingState || state == QMediaPlayer::PausedState);
         const auto position = static_cast<quint64>(qMax<qint64>(0, media_->position()));
         auto* worker = worker_;
         if (!QMetaObject::invokeMethod(worker, [worker, thread, save, session, position] {
@@ -1282,6 +1347,9 @@ signals:
     void artistsChanged();
     void playbackRestoredChanged();
     void messageChanged();
+    void loadingHintChanged();
+    void playIntentChanged();
+    void recoveryDurationChanged();
     void stateChanged();
     void busyChanged();
     void navChanged();
@@ -1324,9 +1392,9 @@ signals:
     void askRemoveDuplicates();
     void queueDuplicateCountChanged();
     void askReportReady(quint64 session);
-    void askReportFailed(quint64 session, QString reason);
+    void askReportFailure(quint64 session, int kind, QString reason, quint64 position, quint64 generation);
     void askReportPause(quint64 session, bool paused);
-    void askReportEnded(quint64 session);
+    void askReportEnded(quint64 session, quint64 position, quint64 duration, quint64 generation);
     void askRefreshQueue();
     void askRefreshPlayback();
     void askSavePlaylist(QString name);
@@ -1339,6 +1407,7 @@ signals:
     void askRefreshFavorites();
     void askDiscoverArtists(QString seed);
     void askSetProgress(quint64 session, quint64 ms);
+    void askSaveSeek(quint64 session, quint64 ms);
     void askSetVolume(float volume);
     void askSetPlayOrder(int order);
 
@@ -1365,9 +1434,37 @@ private:
         emit askSearch(searchKeyword_, page);
     }
 
+    /// 此刻的播放位置是否可信：续播 seek 未完成、或正在处理播放器错误（出错后进度会被重置）时不可信。
+    bool positionTrusted() const {
+        return readyReported_ && !failurePending_ && (pendingResumeMs_ == 0 || resumeApplied_);
+    }
+
+    /// 报告失败或播完时使用的位置：有可信采样就用它，否则就是本次加载要恢复到的断点。
+    quint64 reportedPosition() const {
+        return hasValidPosition_ ? lastValidPositionMs_ : static_cast<quint64>(qMax<qint64>(0, pendingResumeMs_));
+    }
+
+    void reportPlayerFailure(QMediaPlayer::Error error, const QString& reason) {
+        if (failurePending_ || !installedSession_) return;
+        failurePending_ = true;
+        if (media_->duration() > 0 && media_->isSeekable()) {
+            recoveryDuration_ = media_->duration();
+            emit recoveryDurationChanged();
+        }
+        updatePlayIntent();
+        loadingHintTimer_.stop();
+        setLoadingHint({});
+        recoveryTimer_.stop();
+        emit askReportFailure(installedSession_, static_cast<int>(error), reason, reportedPosition(), musea::recovery_generation());
+    }
+
     void connectPlayer(QMediaPlayer* player, quint64 session) {
         const auto publishState = [this, player, session] {
-            if (player != media_ || session == 0) return;
+            if (player != media_ || session == 0 || failurePending_) return;
+            if (recovering_) {
+                finishRecovery();
+                return;
+            }
             const auto status = player->mediaStatus();
             const auto state = player->playbackState();
             if (!readyReported_) {
@@ -1375,36 +1472,55 @@ private:
                     && status != QMediaPlayer::BufferedMedia) return;
                 if (state == QMediaPlayer::StoppedState) return;
                 readyReported_ = true;
+                setLoadingHint({});
                 if (state == QMediaPlayer::PlayingState) emit askReportReady(session);
                 else emit askReportPause(session, true);
+                if (pendingResumeMs_ > 0) maybeApplyResume(player->duration());
             } else if (state != QMediaPlayer::StoppedState) {
                 emit askReportPause(session, state == QMediaPlayer::PausedState);
             }
         };
         connect(player, &QMediaPlayer::mediaStatusChanged, this, [this, player, session, publishState](QMediaPlayer::MediaStatus status) {
             if (player != media_ || session == 0) return;
-            if (status == QMediaPlayer::EndOfMedia) emit askReportEnded(session);
-            else if (!readyReported_) publishState();
+            if (status == QMediaPlayer::EndOfMedia) {
+                // 提前断流也可能被播放器当成播完；Rust 会结合代理记录决定是恢复还是推进队列。
+                if (!failurePending_) emit askReportEnded(session, reportedPosition(), static_cast<quint64>(qMax<qint64>(0, player->duration())), musea::recovery_generation());
+            } else if (!readyReported_) publishState();
         });
         connect(player, &QMediaPlayer::playbackStateChanged, this,
                 [this, player, session, publishState](QMediaPlayer::PlaybackState state) {
             if (player != media_ || session == 0) return;
             publishState();
-            if (readyReported_ && state == QMediaPlayer::PausedState && (pendingResumeMs_ == 0 || resumeApplied_)) {
-                emit askSetProgress(session, static_cast<quint64>(player->position()));
+            if (failurePending_ || recovering_ || state != player->playbackState()) return;
+            // 播放意图跟随真实状态（媒体键、快捷键等暂停途径也要同步）；恢复时的临时停顿不算，
+            // Stopped 多来自播完或出错，也不代表用户想暂停。
+            if (state != QMediaPlayer::StoppedState) wantPlaying_ = state == QMediaPlayer::PlayingState;
+            updatePlayIntent();
+            if (state == QMediaPlayer::PausedState && positionTrusted()) {
+                lastValidPositionMs_ = static_cast<quint64>(qMax<qint64>(0, player->position()));
+                hasValidPosition_ = true;
+                emit askSetProgress(session, lastValidPositionMs_);
             }
         });
-        connect(player, &QMediaPlayer::errorOccurred, this, [this, player, session](QMediaPlayer::Error, const QString& reason) {
-            if (player == media_ && session != 0) emit askReportFailed(session, reason);
+        connect(player, &QMediaPlayer::errorOccurred, this, [this, player, session](QMediaPlayer::Error error, const QString& reason) {
+            if (player == media_ && error != QMediaPlayer::NoError) reportPlayerFailure(error, reason);
         });
         connect(player, &QMediaPlayer::positionChanged, this, [this, player, session](qint64 position) {
-            if (player != media_ || session == 0 || !readyReported_ || position < 0
-                || (pendingResumeMs_ > 0 && !resumeApplied_)) return;
+            if (player != media_ || session == 0 || !positionTrusted() || position < 0) return;
+            // 正常播放、暂停和用户拖动都更新内存进度；不能取历史最大值，用户可能主动拖回开头。
+            lastValidPositionMs_ = static_cast<quint64>(position);
+            hasValidPosition_ = true;
             const auto now = progressClock_.elapsed();
             if (now - lastProgressWrite_ < 5000) return;
             lastProgressWrite_ = now;
-            emit askSetProgress(session, static_cast<quint64>(position));
+            emit askSetProgress(session, lastValidPositionMs_);
         });
+    }
+
+    void clearRecoveryDuration() {
+        if (!recoveryDuration_) return;
+        recoveryDuration_ = 0;
+        emit recoveryDurationChanged();
     }
 
     void resetPlayer(quint64 session) {
@@ -1422,18 +1538,79 @@ private:
         pendingResumeMs_ = 0;
         resumeApplied_ = false;
         lastProgressWrite_ = progressClock_.elapsed();
+        failurePending_ = false;
+        recovering_ = false;
+        hasValidPosition_ = false;
+        lastValidPositionMs_ = 0;
+        setLoadingHint({});
+        loadingHintTimer_.stop();
+        recoveryTimer_.stop();
+        if (!session) {
+            clearRecoveryDuration();
+            pendingSeekMs_.reset();
+        }
+        updatePlayIntent();
         media_->setAudioOutput(&output_);
         connectPlayer(media_, session);
         videoPreview_.setMaster(media_);
         emit mediaChanged();
     }
 
-    /// 恢复进度：时长已知且本次加载可 seek 后执行一次。
+    // 自动恢复始终先暂停加载。媒体就绪且断点已应用后，才通知 Engine 结束计时。
+    void finishRecovery() {
+        if (!recovering_ || failurePending_ || media_->playbackState() == QMediaPlayer::StoppedState) return;
+        const auto status = media_->mediaStatus();
+        if (status != QMediaPlayer::LoadedMedia && status != QMediaPlayer::BufferingMedia
+            && status != QMediaPlayer::BufferedMedia) return;
+        if (pendingResumeMs_ > 0) {
+            if (!media_->isSeekable() || media_->duration() <= 0 || resumeApplied_) return;
+            resumeApplied_ = true;
+            media_->setPosition(qMin(pendingResumeMs_, media_->duration() - 1));
+            if (failurePending_) return;
+        }
+        recovering_ = false;
+        readyReported_ = true;
+        recoveryTimer_.stop();
+        clearRecoveryDuration();
+        setLoadingHint({});
+        emit askReportPause(installedSession_, true);
+        if (wantPlaying_) media_->play();
+        updatePlayIntent();
+    }
+
     void maybeApplyResume(qint64 duration) {
+        if (recovering_) {
+            finishRecovery();
+            return;
+        }
         if (resumeApplied_ || duration <= 0 || !media_->isSeekable()) return;
         resumeApplied_ = true;
         const qint64 target = qMin<qint64>(pendingResumeMs_, duration - 1);
         if (target > 0) media_->setPosition(target);
+    }
+
+    /// 用户主动切歌时让进行中的自动恢复立即放弃取源：Worker 串行执行，不能被网络请求拖住。
+    void cancelPendingRecovery() { musea::cancel_pending_recovery(); }
+
+    /// 播放意图与按钮图标同步：出错后 Qt 的播放器状态可能仍停在 Playing，不能拿它决定按钮显示什么。
+    void updatePlayIntent() {
+        const bool intent = failurePending_ || recovering_
+            ? wantPlaying_
+            : media_ && media_->playbackState() == QMediaPlayer::PlayingState;
+        if (playIntent_ == intent) return;
+        playIntent_ = intent;
+        emit playIntentChanged();
+    }
+
+    void setLoadingHint(const QString& hint) {
+        if (loadingHint_ == hint) return;
+        loadingHint_ = hint;
+        emit loadingHintChanged();
+    }
+
+    void startLoadingHint(bool recovering) {
+        hintRecovering_ = recovering;
+        loadingHintTimer_.start();
     }
 
     void setBusy(bool value) {
@@ -1598,6 +1775,8 @@ private:
         if (!error.isEmpty()) {
             setMessage(error);
             markPlaybackRestored();
+            failurePending_ = false;
+            updatePlayIntent();
             return;
         }
         setMessage(info.message);
@@ -1632,14 +1811,24 @@ private:
         }
 
         if (!info.source.isEmpty()) {
+            failurePending_ = false;
             // 回执返回的 Loading 快照可能重复；同一会话和地址只安装一次。
             if (installedSession_ == info.session && installedSource_ == info.source) return;
+            // 普通加载总是播放；自动恢复沿用用户此前的播放/暂停意图，并先停在断点。
+            if (!info.recovering) {
+                wantPlaying_ = true;
+                clearRecoveryDuration();
+            }
+            const bool overrideSeek = info.recovering && pendingSeekMs_.has_value();
+            const qint64 resume = overrideSeek ? *pendingSeekMs_ : static_cast<qint64>(info.resumeMs);
+            if (overrideSeek) emit askSaveSeek(info.session, static_cast<quint64>(resume));
+            pendingSeekMs_.reset();
             resetPlayer(info.session);
+            recovering_ = info.recovering;
             installedSource_ = info.source;
-            pendingResumeMs_ = static_cast<qint64>(info.resumeMs);
-            resumeApplied_ = false;
-            readyReported_ = false;
-            if (pendingResumeMs_ > 0) {
+            pendingResumeMs_ = resume;
+            updatePlayIntent();
+            if (recovering_ || pendingResumeMs_ > 0) {
                 auto* player = media_;
                 connect(player, &QMediaPlayer::durationChanged, this, [this, player](qint64 duration) {
                     if (player == media_) maybeApplyResume(duration);
@@ -1648,10 +1837,17 @@ private:
                     if (player == media_ && seekable) maybeApplyResume(player->duration());
                 });
             }
+            if (recovering_) recoveryTimer_.start(static_cast<int>(info.recoveryDeadline.remainingTime()));
+            startLoadingHint(info.recovering);
             media_->setSource(QUrl(info.source));
-            media_->play();
+            if (recovering_ || !wantPlaying_) media_->pause();
+            else media_->play();
         } else if (info.state == QStringLiteral("failed") || info.state == QStringLiteral("idle")) {
+            failurePending_ = false;
+            if (pendingSeekMs_ && info.state == QStringLiteral("failed") && installedSession_ == info.session)
+                emit askSaveSeek(info.session, static_cast<quint64>(*pendingSeekMs_));
             if (installedSession_ != 0) resetPlayer(0);
+            updatePlayIntent();
         }
     }
 
@@ -1700,13 +1896,28 @@ private:
     StartupCache cache_;
     ListeningLetters listeningLetters_;
     RustWorker* worker_ = nullptr;
-    QString currentBvid_, title_, artist_, cover_, coverThumbnail_, message_, state_;
+    QString currentBvid_, title_, artist_, cover_, coverThumbnail_, message_, state_, loadingHint_;
+    bool playIntent_ = false;
     bool playbackRestored_ = false;
     quint64 session_ = 0;
     quint64 entryId_ = 0;
     qint64 pendingResumeMs_ = 0;
+    /// 播放器出错、尚未装上新源时用户拖到的位置：恢复或随后的手动重试都从这里继续。
+    std::optional<qint64> pendingSeekMs_ = std::nullopt;
     bool resumeApplied_ = false;
     bool readyReported_ = false;
+    /// 自动恢复的报告正在处理中：期间忽略播放器的后续事件，播放按钮只记录意图。
+    bool failurePending_ = false;
+    /// 本次加载来自自动恢复：先停在断点，seek 生效后再继续。
+    bool recovering_ = false;
+    /// 用户当前的播放/暂停意图，自动恢复后照此执行。
+    bool wantPlaying_ = true;
+    bool hasValidPosition_ = false;
+    quint64 lastValidPositionMs_ = 0;
+    QTimer loadingHintTimer_;
+    QTimer recoveryTimer_;
+    qint64 recoveryDuration_ = 0;
+    bool hintRecovering_ = false;
     bool hasNext_ = false;
     bool hasPrevious_ = false;
     qreal volume_ = 0.7;

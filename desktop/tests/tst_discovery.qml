@@ -108,6 +108,8 @@ TestCase {
         }
     }
 
+    Musea.MuseaDialog { id: plainDialog; title: "保存队列为歌单"; preferredWidth: 398 }
+
     Binding { target: Musea.ThemePalette; property: "cornerRadius"; value: themePrefs.cornerRadius }
     Binding { target: Musea.ThemePalette; property: "sidebarWidth"; value: themePrefs.sidebarWidth }
 
@@ -361,6 +363,83 @@ TestCase {
             }
         } finally {
             home.width = originalWidth
+        }
+    }
+
+    /// 设置窗口：内容为外框边线留出同样的宽度，四周边框连续可见。
+    function test_settingsContentKeepsTheFrameBorderVisible() {
+        settings.open()
+        try {
+            tryVerify(() => settings.opened)
+            const frame = settings.background.border.width
+            compare(frame, 1)
+            compare(settings.contentItem.x, frame)
+            compare(settings.width - (settings.contentItem.x + settings.contentItem.width), frame)
+            compare(settings.height - (settings.contentItem.y + settings.contentItem.height), frame)
+            // 左侧导航与右侧内容之间不留缝。
+            const [rail, pane] = settings.contentItem.children
+            compare(rail.x + rail.width, pane.x)
+            compare(rail.bottomLeftRadius, activeTheme.radiusLg - frame)
+            compare(pane.bottomRightRadius, activeTheme.radiusLg - frame)
+        } finally {
+            settings.close()
+        }
+    }
+
+    /// 四周边框像素连续：左右与底部的边线不能被内容背景盖住，应与顶边线一致。
+    function test_settingsBorderPixelsAreContinuous() {
+        settings.open()
+        try {
+            tryVerify(() => settings.opened)
+            // Popup 不是 Item：抓取它的背景所在的容器，坐标即窗口内坐标。
+            const shot = grabImage(settings.background.parent)
+            compare(shot.width, settings.width)
+            compare(shot.height, settings.height)
+            const px = (x, y) => shot.pixel(x, y)
+            const middle = Math.round((settings.header.height + settings.height) / 2)
+            const top = px(Math.round(settings.width / 2), 0)
+            compare(px(0, middle), top, "左边框应与顶边框同色")
+            compare(px(settings.width - 1, middle), top, "右边框应与顶边框同色")
+            compare(px(Math.round(settings.width / 2), settings.height - 1), top, "底边框应与顶边框同色")
+            // 边线内侧紧邻的是内容背景，必须与边线可区分，否则说明边线被盖住了。
+            verify(px(2, middle) !== top, "边线与内容背景不应同色")
+            verify(px(settings.width - 3, middle) !== top, "边线与内容背景不应同色")
+        } finally {
+            settings.close()
+        }
+    }
+
+    /// 设置窗口标题栏上下留白对称，图标与关闭按钮垂直居中。
+    function test_settingsHeaderIsVerticallyCentred() {
+        settings.open()
+        try {
+            tryVerify(() => settings.opened)
+            compare(settings.headerTopPadding, 12)
+            compare(settings.headerBottomPadding, 12)
+            const header = settings.header
+            const row = header.children[0]
+            compare(row.y, settings.headerTopPadding)
+            compare(header.height - (row.y + row.height), settings.headerBottomPadding)
+            const close = row.children[row.children.length - 1]
+            compare(close.height, 32)
+            verify(Math.abs((row.y + close.y + close.height / 2) - header.height / 2) < 0.51, "关闭按钮应在标题栏垂直居中")
+        } finally {
+            settings.close()
+        }
+    }
+
+    /// 其他公共弹窗保持原有标题栏留白。
+    function test_plainDialogKeepsDefaultHeaderPaddings() {
+        compare(plainDialog.headerTopPadding, 17)
+        compare(plainDialog.headerBottomPadding, 0)
+        plainDialog.open()
+        try {
+            tryVerify(() => plainDialog.opened)
+            const row = plainDialog.header.children[0]
+            compare(row.y, 17)
+            compare(plainDialog.header.height, row.height + 17)
+        } finally {
+            plainDialog.close()
         }
     }
 }

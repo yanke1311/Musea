@@ -19,7 +19,8 @@ Item {
     property bool queueOpen: false
     property string bubbleText: ""
     readonly property bool hasPopup: volumePopup.visible || orderMenu.visible || moreMenu.visible
-    readonly property bool playing: controller.media && controller.media.playbackState === MediaPlayer.PlayingState
+    // 按钮图标跟随播放意图：出错待处理与恢复加载期间，播放器的真实状态可能与用户的意图不一致。
+    readonly property bool playing: controller.playIntent
     readonly property color controlInk: theme.text1
     readonly property color controlMuted: theme.text2
     property real browsingLeft: 0
@@ -274,7 +275,19 @@ Item {
                         elide: Text.ElideRight
                         textFormat: Text.PlainText
                     }
+                    // 加载较久时的状态提示（正在加载 / 正在恢复播放），不与失败提示同时出现。
                     Label {
+                        objectName: "playerHint"
+                        Layout.fillWidth: true
+                        visible: text.length > 0 && bar.controller.state !== "failed"
+                        text: bar.controller.loadingHint ?? ""
+                        font.pixelSize: theme.caption
+                        color: theme.text2
+                        elide: Text.ElideRight
+                        textFormat: Text.PlainText
+                    }
+                    Label {
+                        objectName: "playerError"
                         Layout.fillWidth: true
                         visible: bar.controller.state === "failed" && bar.controller.message.length > 0
                         text: bar.controller.message
@@ -478,8 +491,9 @@ Item {
                         Layout.preferredHeight: 18
                         padding: 0
                         from: 0
-                        to: Math.max(1, bar.controller.media ? bar.controller.media.duration : 1)
-                        enabled: bar.controller.media && bar.controller.media.seekable
+                        readonly property real duration: bar.controller.recoveryDuration || bar.controller.media?.duration || 0
+                        to: Math.max(1, duration)
+                        enabled: bar.controller.recoveryDuration > 0 || (bar.controller.media && bar.controller.media.seekable)
                         Accessible.name: "播放进度"
                         property real requestedPosition: 0
                         background: Rectangle {
@@ -520,7 +534,7 @@ Item {
                     }
                     Label {
                         Layout.preferredWidth: Math.max(35, implicitWidth)
-                        text: bar.controller.media?.duration > 0 ? theme.formatTime(bar.controller.media.duration) : "--:--"
+                        text: seek.duration > 0 ? theme.formatTime(seek.duration) : "--:--"
                         font.pixelSize: theme.caption
                         font.family: theme.numericFont
                         font.weight: Font.Medium

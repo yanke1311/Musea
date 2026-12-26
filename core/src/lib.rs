@@ -19,7 +19,7 @@ pub mod session;
 mod source;
 mod store;
 
-use engine::{Engine, PlaybackView};
+use engine::{Engine, FailureKind, PlaybackView};
 use error::Error;
 use session::{PlayOrder, PlayState, Track};
 
@@ -76,6 +76,8 @@ mod ffi {
         queue_changed: bool,
         has_next: bool,
         has_previous: bool,
+        recovering: bool,
+        recovery_remaining_ms: u64,
     }
 
     struct QueueSnapshot {
@@ -179,6 +181,10 @@ mod ffi {
     extern "Rust" {
         type Library;
         fn new_library(data_dir: &str) -> Result<Box<Library>>;
+        /// 用户主动切歌、移除当前曲目时调用：让进行中的自动恢复立即放弃取源。
+        fn cancel_pending_recovery();
+        /// 当前取消代次。界面报告播放器失败或播完时带上它，Engine 据此识别「出错之后用户已经操作过」。
+        fn recovery_generation() -> u64;
 
         // 阶段 1：链接到播放
         type VideoSearch;
@@ -212,9 +218,12 @@ mod ffi {
         fn play(self: &mut Library, entry_id: u64) -> Result<Playback>;
         fn retry(self: &mut Library) -> Result<Playback>;
         fn report_ready(self: &mut Library, session: u64) -> Result<Playback>;
-        fn report_failed(self: &mut Library, session: u64, reason: &str) -> Result<Playback>;
+        /// 播放器出错。`kind` 对应 QMediaPlayer::Error，`position_ms` 为界面内存中最后有效的播放位置
+        /// （没有采样时是本次要恢复到的断点），`generation` 是发出这份报告时的取消代次。
+        fn report_failure(self: &mut Library, session: u64, kind: u8, reason: &str, position_ms: u64, generation: u64) -> Result<Playback>;
         fn report_pause(self: &mut Library, session: u64, paused: bool) -> Result<Playback>;
-        fn report_ended(self: &mut Library, session: u64) -> Result<Playback>;
+        /// 播放器报告播完。带上播放位置与时长，用于区分自然结束与提前断流。
+        fn report_ended(self: &mut Library, session: u64, position_ms: u64, duration_ms: u64, generation: u64) -> Result<Playback>;
 
         // 阶段 2：队列
         fn queue(self: &Library) -> Result<Vec<QueueItem>>;
@@ -243,6 +252,7 @@ mod ffi {
         fn play_order(self: &Library) -> u8;
         fn set_play_order(self: &mut Library, code: u8) -> Result<()>;
         fn set_progress(self: &mut Library, session: u64, ms: u64) -> Result<()>;
+        fn save_seek(self: &mut Library, session: u64, ms: u64) -> Result<()>;
         fn set_volume(self: &Library, volume: f32) -> Result<()>;
     }
 }
@@ -254,6 +264,10 @@ pub struct Library {
 fn new_library(data_dir: &str) -> Result<Box<Library>, Error> {
     Ok(Box::new(Library { inner: Engine::new(data_dir)? }))
 }
+
+fn cancel_pending_recovery() { engine::cancel_pending_recovery(); }
+
+fn recovery_generation() -> u64 { engine::recovery_generation() }
 
 fn to_ffi_track(track: &Track) -> ffi::Track {
     ffi::Track {
@@ -301,6 +315,8 @@ fn to_ffi_playback(view: &PlaybackView) -> ffi::Playback {
         queue_changed: view.queue_changed,
         has_next: view.has_next,
         has_previous: view.has_previous,
+        recovering: view.recovering,
+        recovery_remaining_ms: view.recovery_remaining_ms,
     }
 }
 
@@ -480,14 +496,15 @@ impl Library {
     fn report_ready(&mut self, session: u64) -> Result<ffi::Playback, Error> {
         Ok(to_ffi_playback(&self.inner.ready(session)?))
     }
-    fn report_failed(&mut self, session: u64, reason: &str) -> Result<ffi::Playback, Error> {
-        Ok(to_ffi_playback(&self.inner.failed(session, reason)?))
+    fn report_failure(&mut self, session: u64, kind: u8, reason: &str, position_ms: u64, generation: u64) -> Result<ffi::Playback, Error> {
+        let kind = FailureKind::from_code(kind).ok_or_else(|| Error::Internal("未知的播放器错误类别".into()))?;
+        Ok(to_ffi_playback(&self.inner.report_failure(session, kind, reason, position_ms, generation)?))
     }
     fn report_pause(&mut self, session: u64, paused: bool) -> Result<ffi::Playback, Error> {
         Ok(to_ffi_playback(&self.inner.pause(session, paused)?))
     }
-    fn report_ended(&mut self, session: u64) -> Result<ffi::Playback, Error> {
-        Ok(to_ffi_playback(&self.inner.ended(session)?))
+    fn report_ended(&mut self, session: u64, position_ms: u64, duration_ms: u64, generation: u64) -> Result<ffi::Playback, Error> {
+        Ok(to_ffi_playback(&self.inner.ended_at(session, position_ms, duration_ms, generation)?))
     }
     fn queue(&self) -> Result<Vec<ffi::QueueItem>, Error> {
         Ok(to_ffi_queue(&self.inner.queue()?))
@@ -562,6 +579,9 @@ impl Library {
     fn set_play_order(&mut self, code: u8) -> Result<(), Error> {
         let order = PlayOrder::from_code(code).ok_or_else(|| Error::Internal("未知的播放顺序".into()))?;
         self.inner.set_play_order(order)
+    }
+    fn save_seek(&mut self, session: u64, ms: u64) -> Result<(), Error> {
+        self.inner.save_seek(session, ms)
     }
     fn set_progress(&mut self, session: u64, ms: u64) -> Result<(), Error> {
         self.inner.set_progress(session, ms)

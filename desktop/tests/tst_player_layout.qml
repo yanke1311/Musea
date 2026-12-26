@@ -51,6 +51,10 @@ Item {
         property string cover: ""
         property string coverThumbnail: ""
         property string message: ""
+        property string loadingHint: ""
+        /// 与桌面控制器一致：按钮显示的是播放意图，这里默认跟随模拟播放器的状态。
+        property bool playIntent: media.playbackState === MediaPlayer.PlayingState
+        property int recoveryDuration: 0
         property real volume: 0.4
         property int playOrder: 0
         property bool canSetPlayOrder: true
@@ -291,6 +295,21 @@ Item {
             tryVerify(() => bar.coverAnchor.visible && Math.abs(play.mapToItem(bar, 0, 0).x - originalX) < 1)
         }
 
+        function test_seekAvailableDuringReload() {
+            const seek = findChild(bar, "seekSlider")
+            playerStub.media.seekable = false
+            playerStub.recoveryDuration = 90000
+            try {
+                compare(seek.enabled, true)
+                compare(seek.to, 90000)
+                playerStub.recoveryDuration = 0
+                compare(seek.enabled, false)
+            } finally {
+                playerStub.recoveryDuration = 0
+                playerStub.media.seekable = true
+            }
+        }
+
         function test_seekCommitsOnce() {
             const seek = findChild(bar, "seekSlider")
             playerStub.seekRequests = []
@@ -420,7 +439,11 @@ Item {
                 stage.seekToLyric(0, true)
                 compare(playerStub.seekRequests, [4350, 1350])
                 compare(playerStub.playRequests, 1)
+                playerStub.playIntent = true
+                stage.seekToLyric(0, true)
+                compare(playerStub.playRequests, 1, "恢复中已有播放意图，歌词跳转不能把它反转")
             } finally {
+                playerStub.playIntent = Qt.binding(() => playerStub.media.playbackState === MediaPlayer.PlayingState)
                 Musea.ThemePalette.lyricOffsetMs = offset
             }
         }
@@ -533,6 +556,50 @@ Item {
             compare(playerStub.commentRequests[2].page, 2)
             playerStub.commentsAvailable(3, [first, second], 2, 0, "")
             compare(panel.rows.map(row => row.id), ["12", "13"])
+        }
+
+        /// 恢复期间按钮显示播放意图，而不是播放器的真实状态：用户此时点暂停，恢复完成后保持暂停。
+        function test_playButtonFollowsIntentDuringRecovery() {
+            const glyph = findChild(bar, "playGlyph")
+            const button = findChild(bar, "playToggle")
+            // 出错后播放器可能仍停在 Playing，但用户已选择暂停。
+            playerStub.media.playbackState = MediaPlayer.PlayingState
+            playerStub.playIntent = false
+            compare(glyph.name, "play")
+            compare(button.Accessible.name, "播放")
+            // 选择继续播放：恢复完成前就显示暂停，点击可再次改为暂停。
+            playerStub.playIntent = true
+            compare(glyph.name, "pause")
+            compare(button.Accessible.name, "暂停")
+            playerStub.playIntent = false
+            compare(glyph.name, "play")
+            playerStub.media.playbackState = MediaPlayer.PausedState
+            playerStub.playIntent = false
+        }
+
+        /// 加载较久时在曲目信息下方显示加载/恢复提示；失败时同一位置显示用户可理解的错误。
+        function test_hintAndFailureMessageOccupyTheCaptionSlot() {
+            const hint = findChild(bar, "playerHint")
+            const error = findChild(bar, "playerError")
+            verify(hint && error)
+            playerStub.state = "loading"
+            playerStub.loadingHint = "正在恢复播放…"
+            compare(hint.visible, true)
+            compare(hint.text, "正在恢复播放…")
+            compare(error.visible, false)
+            // 恢复成功后提示消失，不残留。
+            playerStub.loadingHint = ""
+            compare(hint.visible, false)
+            playerStub.state = "failed"
+            playerStub.message = "音源暂不可用，请重试"
+            compare(error.visible, true)
+            compare(error.text, "音源暂不可用，请重试")
+            // 失败状态下即使提示未清也不显示，避免两行文字叠加。
+            playerStub.loadingHint = "正在加载…"
+            compare(hint.visible, false)
+            playerStub.loadingHint = ""
+            playerStub.message = ""
+            playerStub.state = "paused"
         }
     }
 }

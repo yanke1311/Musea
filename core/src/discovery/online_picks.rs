@@ -458,9 +458,9 @@ async fn verify_video(
     .text()
     .await
     .ok()?;
-    for (_, url) in source::parse_audio(&play).ok()?.into_iter().take(2) {
+    for track in source::parse_audio(&play).ok()?.into_iter().take(2) {
         let Ok(mut response) = client
-            .get(url)
+            .get(track.urls[0].clone())
             .header(REFERER, source::REFERER)
             .header(RANGE, "bytes=0-255")
             .send()
