@@ -26,6 +26,8 @@ data class Prefs(
     val radius: Int = 1,
     val dense: Boolean = false,
     val reduceMotion: Boolean = false,
+    val subtitles: Boolean = true,
+    val translations: Boolean = true,
     val lyricSize: Int = 24,
     val lyricOffset: Float = 0f,
 ) {
@@ -39,10 +41,13 @@ object Settings {
         val radius = intPreferencesKey("cover_radius")
         val dense = booleanPreferencesKey("dense_rows")
         val reduceMotion = booleanPreferencesKey("reduce_motion")
+        val subtitles = booleanPreferencesKey("bili_subtitles")
+        val translations = booleanPreferencesKey("translations")
         val lyricSize = intPreferencesKey("lyric_size")
         val lyricOffset = floatPreferencesKey("lyric_offset")
         val history = stringPreferencesKey("search_history")
         val lastPlayed = stringPreferencesKey("home_last_played")
+        val liveRounds = stringPreferencesKey("live_rounds")
         val homeRecent = stringPreferencesKey("home_recent")
         val homeHeroes = stringPreferencesKey("home_heroes")
         val homePicks = stringPreferencesKey("home_picks")
@@ -69,6 +74,8 @@ object Settings {
                 radius = p[Keys.radius] ?: 1,
                 dense = p[Keys.dense] ?: false,
                 reduceMotion = p[Keys.reduceMotion] ?: false,
+                subtitles = p[Keys.subtitles] ?: true,
+                translations = p[Keys.translations] ?: true,
                 lyricSize = p[Keys.lyricSize] ?: 24,
                 lyricOffset = p[Keys.lyricOffset] ?: 0f,
             )
@@ -88,6 +95,8 @@ object Settings {
 
     suspend fun setReduceMotion(value: Boolean) = store.edit { it[Keys.reduceMotion] = value }
 
+    suspend fun setSubtitles(value: Boolean) = store.edit { it[Keys.subtitles] = value }
+    suspend fun setTranslations(value: Boolean) = store.edit { it[Keys.translations] = value }
     suspend fun setLyricSize(size: Int) = store.edit { it[Keys.lyricSize] = size.coerceIn(18, 34) }
 
     suspend fun setLyricOffset(seconds: Float) = store.edit { it[Keys.lyricOffset] = (seconds * 10f).roundToInt() / 10f }
@@ -131,6 +140,14 @@ object Settings {
     suspend fun saveHomeHistory(recent: List<String>, heroes: List<String>) = store.edit {
         it[Keys.homeRecent] = recent.joinToString("\n")
         it[Keys.homeHeroes] = heroes.joinToString("\n")
+    }
+
+    suspend fun liveHistory() = store.data.first()[Keys.liveRounds] ?: "{}"
+    suspend fun saveLiveHistory(value: String) = store.edit { it[Keys.liveRounds] = value }
+
+    suspend fun clearDiscovery() = store.edit { data ->
+        for (key in listOf(Keys.homeRecent, Keys.homeHeroes, Keys.homePicks, Keys.homeRelated,
+            Keys.homeRelatedSeed, Keys.homeRelatedTitle, Keys.homeArtists, Keys.lastPlayed)) data.remove(key)
     }
 
     suspend fun readHomePicks(): List<Video> = readVideos(Keys.homePicks)

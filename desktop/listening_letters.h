@@ -15,6 +15,7 @@ class ListeningLetters final : public QObject {
 
 public:
     explicit ListeningLetters(StartupCache& cache);
+    void setEnabled(bool enabled);
     QVariantMap current() const { return current_; }
     bool canAdvance() const { return rows_.size() > 1; }
     Q_INVOKABLE void advance();
@@ -34,5 +35,7 @@ private:
     QVariantList rows_;
     QVariantMap current_;
     QList<qsizetype> pending_;
+    bool enabled_ = false;
+    quint64 generation_ = 0;
     bool failed_ = false;
 };

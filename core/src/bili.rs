@@ -1,49 +1,10 @@
-use crate::{error::Error, ffi, input::is_bvid, source};
+use crate::{credentials, error::Error, ffi, input::is_bvid, source};
 use qrcodegen::{QrCode, QrCodeEcc};
 use reqwest::{Client, Response, Url, header::{COOKIE, HeaderValue, REFERER}};
 use serde_json::Value;
 use std::time::Duration;
 
 const PASSPORT: &str = "https://passport.bilibili.com";
-
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-pub(crate) mod credentials {
-    use crate::error::Error;
-    use keyring::{Entry, Error::NoEntry};
-
-    fn entry() -> Result<Entry, Error> {
-        Entry::new("app.musea.player", "bilibili-session")
-            .map_err(|_| Error::Storage("系统凭据库不可用".into()))
-    }
-
-    pub fn load() -> Result<Option<String>, Error> {
-        match entry()?.get_password() {
-            Ok(cookie) => Ok(Some(cookie)),
-            Err(NoEntry) => Ok(None),
-            Err(_) => Err(Error::Storage("无法读取系统凭据库中的 B 站登录态".into())),
-        }
-    }
-
-    pub fn save(cookie: &str) -> Result<(), Error> {
-        entry()?.set_password(cookie)
-            .map_err(|_| Error::Storage("无法保存 B 站登录态到系统凭据库".into()))
-    }
-
-    pub fn clear() -> Result<(), Error> {
-        match entry()?.delete_credential() {
-            Ok(()) | Err(NoEntry) => Ok(()),
-            Err(_) => Err(Error::Storage("无法移除 B 站登录态，请解锁系统凭据库后重试".into())),
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub(crate) mod credentials {
-    use crate::error::Error;
-    pub fn load() -> Result<Option<String>, Error> { Ok(None) }
-    pub fn save(_: &str) -> Result<(), Error> { Err(Error::Storage("当前平台仅支持本次运行登录".into())) }
-    pub fn clear() -> Result<(), Error> { Ok(()) }
-}
 
 pub struct BiliSession {
     pub(crate) client: Client,
@@ -145,7 +106,7 @@ impl BiliSession {
     pub fn cookie(&self) -> Option<&HeaderValue> { self.cookie.as_ref() }
 
     pub async fn restore_login(&mut self) -> Result<String, Error> {
-        let Some(saved) = credentials::load()? else { return Ok(String::new()); };
+        let Some(saved) = credentials::load("bilibili")? else { return Ok(String::new()); };
         self.restore_session(&saved).await
     }
 
@@ -163,7 +124,7 @@ impl BiliSession {
             return Err(Error::Network("本次扫码已结束，请重新扫码".into()));
         }
         let (_, cookie, name, face) = self.confirmed.take().unwrap();
-        let notice = if credentials::save(cookie.to_str().unwrap_or_default()).is_ok() { String::new() }
+        let notice = if credentials::save("bilibili", cookie.to_str().unwrap_or_default()).is_ok() { String::new() }
             else { "已登录，本次运行可用。系统凭据库未能保存登录态。".into() };
         self.cookie = Some(cookie);
         self.face = face.clone();
@@ -176,7 +137,7 @@ impl BiliSession {
     }
 
     pub fn sign_out(&mut self) -> Result<(), Error> {
-        credentials::clear()?;
+        credentials::clear("bilibili")?;
         self.attempt = None;
         self.confirmed = None;
         self.cookie = None;

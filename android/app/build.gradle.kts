@@ -176,6 +176,8 @@ dependencies {
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("junit:junit:4.13.2")
     testImplementation("junit:junit:4.13.2")
+    // Match rustls-platform-verifier-android in Cargo.lock.
+    implementation("org.rustls:rustls-platform-verifier:0.2.0")
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.session)
     implementation(libs.androidx.datastore.preferences)

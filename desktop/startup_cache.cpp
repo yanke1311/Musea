@@ -19,14 +19,17 @@
 namespace {
 constexpr qsizetype maxImageBytes = 4 * 1024 * 1024;
 constexpr qsizetype maxManifestBytes = 128 * 1024;
-constexpr qsizetype maxRows = 32;
+constexpr qsizetype maxRows = 64;
 
 QUrl coverUrl(const QString& source) {
     QUrl url(source.startsWith(QStringLiteral("//")) ? QStringLiteral("https:") + source : source, QUrl::StrictMode);
     if (url.scheme() == QStringLiteral("http")) url.setScheme(QStringLiteral("https"));
     if (!url.isValid() || url.scheme() != QStringLiteral("https") || !url.userInfo().isEmpty()
-        || (url.port() != -1 && url.port() != 443) || url.path().isEmpty()
-        || !url.host().endsWith(QStringLiteral(".hdslb.com"))) return {};
+        || (url.port() != -1 && url.port() != 443) || url.path().isEmpty()) return {};
+    const auto host = url.host();
+    if (!host.endsWith(".hdslb.com") && !host.endsWith(".gtimg.cn") && !host.endsWith(".qpic.cn")
+        && !host.endsWith(".music.126.net") && !host.endsWith(".music.163.com")
+        && !host.endsWith(".qlogo.cn") && !host.endsWith(".y.qq.com")) return {};
     url.setFragment({});
     return url;
 }
@@ -98,7 +101,8 @@ void StartupCache::fetchCover(const QString& source, std::function<void(QString)
 
     QNetworkRequest request(coverUrl(source));
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-    request.setRawHeader("Referer", "https://www.bilibili.com/");
+    if (request.url().host().endsWith(".hdslb.com"))
+        request.setRawHeader("Referer", "https://www.bilibili.com/");
     auto* reply = network_.get(request);
     reply->setReadBufferSize(maxImageBytes + 1);
     // A full shelf shares each CDN connection pool, including requests waiting for a slot.
@@ -139,11 +143,16 @@ QVariantList StartupCache::withLocalCovers(const QVariantList& rows) const {
     prepared.reserve(rows.size());
     for (const auto& value : rows) {
         auto row = value.toMap();
-        if (row.value(QStringLiteral("bvid")).toString().isEmpty() || row.value(QStringLiteral("title")).toString().isEmpty()) return {};
+        const auto provider = row.value("provider").toString();
+        const bool music = provider == "qqmusic" || provider == "netease";
+        if (row.value("title").toString().isEmpty() || (!music && row.value("bvid").toString().isEmpty())) return {};
         const auto source = row.value(QStringLiteral("cover")).toString();
         if (!source.isEmpty()) {
             const auto local = localCover(source);
-            if (!local.isEmpty()) row.insert(QStringLiteral("cover"), local);
+            if (!local.isEmpty()) {
+                if (music) row.insert("originalCover", source);
+                row.insert(QStringLiteral("cover"), local);
+            } else if (music && coverUrl(source).isEmpty()) row.insert(QStringLiteral("cover"), QString());
         }
         prepared.append(row);
     }
@@ -182,6 +191,10 @@ bool StartupCache::saveSection(const QString& name, const Section& section) cons
     return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit();
 }
 
+void StartupCache::removeSection(const QString& name) const {
+    QFile::remove(dir_.filePath(name + ".json"));
+}
+
 void StartupCache::prepareSection(const QVariantList& rows, std::function<void(QVariantList)> complete) {
     const auto prepared = withLocalCovers(rows);
     if (prepared.isEmpty()) {
@@ -208,7 +221,10 @@ void StartupCache::prepareSection(const QVariantList& rows, std::function<void(Q
 void StartupCache::trim(const QString& currentCover, const QString& accountAvatar) const {
     if (!pending_.isEmpty()) return;
     QSet<QString> pinned{QUrl(currentCover).toLocalFile(), QUrl(accountAvatar).toLocalFile()};
-    for (const auto& name : {QStringLiteral("music-picks"), QStringLiteral("related")}) {
+    QStringList sections{"music-picks","related"};
+    for (const auto& file : dir_.entryInfoList({"home-*.json"}, QDir::Files))
+        sections.append(file.completeBaseName());
+    for (const auto& name : sections) {
         for (const auto& row : loadSection(name).rows)
             pinned.insert(QUrl(row.toMap().value(QStringLiteral("cover")).toString()).toLocalFile());
     }

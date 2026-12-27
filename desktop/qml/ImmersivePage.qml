@@ -12,6 +12,17 @@ Item {
     property alias lyricTypography: typeface
     readonly property alias glassSource: glassBackdrop
     readonly property rect transitionCoverRect: Qt.rect(artwork.x + recordLabel.x, artwork.y + recordLabel.y, recordLabel.width, recordLabel.height)
+    readonly property string provider: (controller.currentKey || "").split(":")[0]
+    readonly property bool music: provider === "qqmusic" || provider === "netease"
+    readonly property string sourceName: provider === "qqmusic" ? "QQ 音乐" : provider === "netease" ? "网易云音乐" : "哔哩哔哩"
+    readonly property string emptyStatus: platformVideo ? "视频版本暂无独立歌词" : controller.lyricStatus || (music ? "当前版本暂无同步歌词" :
+        controller.currentBvid ? "开启 AI 可显示 B 站字幕" : "")
+    readonly property string trackKey: controller.currentKey || ""
+    readonly property bool platformVideo: music && trackKey.includes(":mv:")
+    onTrackKeyChanged: {
+        videoChoices.close()
+        if (!trackKey.startsWith("bilibili:")) videoMode = trackKey.includes(":mv:")
+    }
     property bool lyricsVisible: true
     property bool motionEnabled: true
     property int lyricSizeOffset: 0
@@ -26,17 +37,19 @@ Item {
     property int captionInset: 0
     property bool previewAvailable: enabled
     property bool videoMode: false
-    readonly property bool videoRequested: previewAvailable && videoMode && controller.currentBvid.length > 0
+    readonly property bool videoRequested: previewAvailable && videoMode && (platformVideo || controller.currentBvid.length > 0)
+    readonly property bool cinema: platformVideo && videoReady
     readonly property bool videoReady: videoRequested && controller.videoPreview.ready
     property real videoBlend: videoReady ? 1 : 0
     Behavior on videoBlend {
         enabled: stage.motionEnabled
         NumberAnimation { duration: 230; easing.type: Easing.InOutQuad }
     }
-    onVideoRequestedChanged: controller.setVideoPreviewActive(videoRequested)
+    readonly property bool previewRequested: previewAvailable && videoMode && !!controller.currentBvid && !trackKey.includes(":mv:")
+    onPreviewRequestedChanged: controller.setVideoPreviewActive(previewRequested)
     property bool browsingLyrics: false
     function seekToLyric(index, resume = false) {
-        const rows = controller.lyricRows
+        const rows = timeline
         if (index < 0 || index >= rows.length) return
         controller.seek(Math.max(0, rows[index].ms + ThemePalette.lyricOffsetMs))
         if (resume && !controller.playIntent) controller.togglePlay()
@@ -76,6 +89,10 @@ Item {
         return line && (line.endMs === undefined || ms < line.endMs) ? lo - 1 : -1
     }
     readonly property string activeText: controller.lyricRows[activeLine]?.text ?? ""
+    readonly property string activeTranslation: controller.lyricRows[activeLine]?.translation ?? ""
+    readonly property string desktopText: activeTranslation ? activeText + "\n" + activeTranslation : activeText
+    readonly property var timeline: controller.lyricRows
+    onTimelineChanged: if (browsingLyrics) followCurrentLine()
     onActiveLineChanged: if (!browsingLyrics && activeLine >= 0) lyrics.currentIndex = activeLine
     onVisibleChanged: if (visible) followCurrentLine()
     Timer { id: resumeLyrics; interval: 3000; onTriggered: stage.followCurrentLine() }
@@ -180,24 +197,24 @@ Item {
 
     ColumnLayout {
         anchors.left: parent.left
-        anchors.leftMargin: Math.min(96, stage.compositionWidth * 0.07)
+        anchors.leftMargin: stage.cinema ? (stage.compositionWidth-videoFrame.width)/2 : Math.min(96, stage.compositionWidth * 0.07)
         anchors.top: parent.top
-        anchors.topMargin: Math.max(stage.captionInset + 48, 78, stage.height * 0.12)
+        anchors.topMargin: stage.cinema ? videoFrame.y-82 : Math.max(stage.captionInset + 48, 78, stage.height * 0.12)
         anchors.bottom: parent.bottom
         anchors.bottomMargin: stage.footerHeight + 30
-        width: stage.compositionWidth * 0.55 - anchors.leftMargin - (stage.panelInset ? 22 : 44)
+        width: stage.cinema ? videoFrame.width : stage.compositionWidth * 0.55 - anchors.leftMargin - (stage.panelInset ? 22 : 44)
         opacity: stage.detailOpacity
         spacing: 8
 
         Label {
             Layout.fillWidth: true
-            text: stage.controller.title.includes(" · ") ? stage.controller.title.split(" · ").pop() : stage.controller.title
+            text: !stage.music && stage.controller.title.includes(" · ") ? stage.controller.title.split(" · ").pop() : stage.controller.title
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
-            maximumLineCount: 2
+            maximumLineCount: stage.cinema ? 1 : 2
             elide: Text.ElideRight
             color: theme.text1
-            font.pixelSize: Math.round(Math.max(27, Math.min(42, stage.compositionWidth * 0.032)))
+            font.pixelSize: stage.cinema ? 24 : Math.round(Math.max(27, Math.min(42, stage.compositionWidth * 0.032)))
             font.family: stage.metadataFont
             font.contextFontMerging: true
             font.weight: Font.Bold
@@ -207,7 +224,21 @@ Item {
             Layout.fillWidth: true
             visible: stage.controller.artist.length > 0
             spacing: 7
+            SourceBadge {
+                visible: stage.music
+                provider: stage.provider
+                Layout.preferredWidth: 18
+                Layout.preferredHeight: 18
+            }
             Label {
+                visible: stage.music
+                objectName: "lyricProvider"
+                text: stage.sourceName + (stage.platformVideo ? "  ·  视频" : "  ·  歌手")
+                color: theme.text2
+                font.pixelSize: theme.caption
+            }
+            Label {
+                visible: !stage.music
                 text: "UP"
                 color: theme.text2
                 font.pixelSize: 10
@@ -230,7 +261,7 @@ Item {
                 font.contextFontMerging: true
             }
             Label {
-                visible: lyrics.visible && stage.compositionWidth >= 720
+                visible: !stage.music && lyrics.visible && stage.compositionWidth >= 720
                 text: theme.subtitleKind(stage.controller.subtitleLanguage) + " 字幕"
                 font.pixelSize: theme.caption
                 font.weight: Font.Medium
@@ -320,7 +351,7 @@ Item {
                         opacity: row.surroundingOpacity + (1 - row.surroundingOpacity) * row.emphasis
                         color: theme.text1
                         font.weight: Font.DemiBold
-                        text: row.modelData.text
+                        text: row.modelData.translation ? row.modelData.text + "\n" + row.modelData.translation : row.modelData.text
                         textFormat: Text.PlainText
                         wrapMode: Text.Wrap
                         lineHeightMode: Text.FixedHeight
@@ -351,18 +382,23 @@ Item {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 y: Math.max(0, lyrics.preferredHighlightBegin)
-                visible: !lyrics.count && (stage.lyricsVisible || stage.controller.subtitleNeedsLogin)
+                visible: !stage.platformVideo && !lyrics.count && (stage.lyricsVisible || stage.controller.subtitleNeedsLogin)
                 spacing: 10
                 Label {
                     width: parent.width
-                    text: stage.controller.lyricStatus || "开启 AI 可显示 B 站字幕"
+                    text: stage.emptyStatus
                     color: theme.text2
                     font.pixelSize: theme.body
                     textFormat: Text.PlainText
                     wrapMode: Text.Wrap
                 }
                 MuseaButton {
-                    visible: stage.controller.subtitleNeedsLogin
+                    visible: stage.music && !stage.controller.subtitlesBusy
+                    text: "重新读取歌词"
+                    onClicked: stage.controller.refreshSubtitles()
+                }
+                MuseaButton {
+                    visible: !stage.music && stage.controller.subtitleNeedsLogin
                     text: stage.controller.accountName ? "B 站账号" : "扫码登录 B 站"
                     emphasis: "primary"
                     onClicked: stage.showLogin()
@@ -458,10 +494,13 @@ Item {
         id: videoFrame
         objectName: "immersiveVideoFrame"
         anchors.right: parent.right
-        anchors.rightMargin: stage.panelInset + 30
-        y: Math.max(stage.windowInset + 24, (stage.height - stage.footerHeight - height) * 0.5)
-        width: stage.compositionWidth * 0.44 - 24
-        height: Math.min(width * 9 / 16, (stage.height - stage.footerHeight) * 0.54)
+        // 独立 MV 自带音轨，画面居中；B 站预览沿用左侧字幕和右侧视频。
+        anchors.rightMargin: stage.panelInset + (stage.platformVideo ? (stage.compositionWidth-width)/2 : 30)
+        y: stage.platformVideo ? (stage.height-stage.footerHeight-height+108)/2 :
+            Math.max(stage.windowInset + 24, (stage.height - stage.footerHeight - height) * 0.5)
+        width: stage.platformVideo ? Math.min(stage.compositionWidth-202,(stage.height-stage.footerHeight-164)*16/9)
+            : stage.compositionWidth * 0.44 - 24
+        height: stage.platformVideo ? width * 9/16 : Math.min(width * 9 / 16, (stage.height - stage.footerHeight) * 0.54)
         radius: 18
         color: "#15212d"
         opacity: stage.videoBlend
@@ -478,15 +517,86 @@ Item {
     }
     Rectangle { id: videoMask; anchors.fill: videoFrame; radius: videoFrame.radius; visible: false; layer.enabled: stage.videoBlend > 0 }
 
+    MuseaButton {
+        id: relatedVideo
+        objectName: "relatedVideo"
+        visible: stage.music
+        anchors.right: parent.right
+        anchors.rightMargin: stage.toolsRightInset
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: stage.footerHeight + 24
+        text: "相关视频"
+        onClicked: videoChoices.open()
+    }
+    Popup {
+        id: videoChoices
+        width: Math.min(416,stage.width-40)
+        height: Math.min(440,stage.height-stage.footerHeight-62)
+        x: Math.max(12,stage.width-stage.toolsRightInset-width)
+        y: relatedVideo.y-height-10
+        padding: 16
+        property var results: []
+        property var request: 0
+        property string message: ""
+        background: Rectangle { radius: theme.radiusCard; color: theme.bgContent; border.color: theme.divider }
+        onOpened: {
+            results = []
+            message = ""
+            const title = stage.controller.title.split(/[（(【]/)[0].trim()
+            const author = stage.controller.artist.split(" / ")[0]
+            request = stage.controller.browseMusic(stage.provider,"videos",(author+" "+title).trim().slice(0,110))
+        }
+        onClosed: request = 0
+        Connections {
+            target: stage.controller
+            ignoreUnknownSignals: true
+            function onCatalogReady(request,id,kind,items,error) {
+                if (!videoChoices.visible || request !== videoChoices.request || kind !== "videos" || id !== stage.provider) return
+                videoChoices.request = 0
+                videoChoices.results = items.filter(r => r.key !== stage.trackKey)
+                videoChoices.message = error || (videoChoices.results.length ? "" : "没有找到相关视频")
+            }
+        }
+        contentItem: ColumnLayout {
+            Label {text:stage.sourceName+" · 相关视频";font.weight:Font.DemiBold;color:theme.text1;font.pixelSize:theme.title}
+            Label {text:"选择后播放视频版本，使用视频原声";color:theme.text2;font.pixelSize:theme.caption}
+            ListView {
+                id: matches
+                clip:true
+                Layout.fillWidth:true
+                Layout.fillHeight:true
+                model: videoChoices.results
+                SkeletonRows {anchors.fill:parent; visible: !!videoChoices.request;kind:"search"}
+                Label {anchors.centerIn:parent;text:videoChoices.message; color:theme.text2}
+                ScrollBar.vertical: MuseaScrollBar {}
+                delegate: ItemDelegate {
+                    id: option
+                    required property var modelData
+                    width: matches.width
+                    height: 70
+                    onClicked: {videoChoices.close();stage.controller.playSongs([modelData])}
+                    contentItem: RowLayout {
+                        CoverArtwork {Layout.preferredWidth:84;Layout.preferredHeight:48;source:option.modelData.cover}
+                        ColumnLayout {
+                            Layout.fillWidth:true
+                            Label {Layout.fillWidth:true;elide:Text.ElideRight;textFormat:Text.PlainText;text:option.modelData.title;color:theme.text1}
+                            Label {Layout.fillWidth:true;elide:Text.ElideRight;textFormat:Text.PlainText;text:option.modelData.author+"  "+option.modelData.duration;color:theme.text2;font.pixelSize:theme.caption}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     StageButton {
         id: videoToggle
         objectName: "videoToggle"
         anchors.right: parent.right
         anchors.rightMargin: stage.toolsRightInset
-        anchors.bottom: collectionButton.top
+        anchors.bottom: stage.platformVideo ? relatedVideo.top : collectionButton.top
         anchors.bottomMargin: 8
         opacity: stage.detailOpacity
-        visible: stage.controller.currentBvid.length > 0
+        visible: stage.platformVideo || stage.controller.currentBvid.length > 0
         Accessible.name: stage.videoMode ? "显示封面" : "播放原视频"
         checked: stage.videoMode
         contentItem: Item {
@@ -507,7 +617,7 @@ Item {
         anchors.verticalCenter: videoToggle.verticalCenter
         width: Math.min(implicitWidth, stage.width * 0.33)
         padding: 8
-        visible: stage.videoRequested && !stage.videoReady
+        visible: stage.previewRequested && !stage.videoReady
         background: Rectangle { color: Qt.alpha(theme.bgContent, 0.91); radius: 9 }
         contentItem: ColumnLayout {
             spacing: 4

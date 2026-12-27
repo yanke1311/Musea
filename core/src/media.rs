@@ -8,6 +8,7 @@
 //!
 //! 视频预览保持单地址直接转发。
 
+use crate::provider::MediaContext;
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -130,6 +131,8 @@ struct Record {
 struct SourceState {
     urls: Arc<[Url]>,
     video: bool,
+    /// 上游请求要求的 Referer 与交给播放器的媒体类型，由 Provider 按来源给出。
+    context: MediaContext,
     /// 撤销信号：新请求被拒，在途请求停止换节点与续传。
     revoked: watch::Sender<bool>,
     /// 最近一次真正交出媒体数据的候选下标。
@@ -202,14 +205,13 @@ impl SourceState {
 #[derive(Clone)]
 pub struct MediaRouter {
     client: Client,
-    referer: String,
     sources: Arc<RwLock<HashMap<Uuid, Arc<SourceState>>>>,
     policy: Policy,
 }
 
 impl MediaRouter {
-    pub fn new(client: Client, referer: impl Into<String>) -> Self {
-        Self { client, referer: referer.into(), sources: Arc::new(RwLock::new(HashMap::new())), policy: Policy::default() }
+    pub fn new(client: Client) -> Self {
+        Self { client, sources: Arc::new(RwLock::new(HashMap::new())), policy: Policy::default() }
     }
 
     /// 调整恢复预算（测试缩短等待用）；须在 `into_router` 之前调用。
@@ -217,28 +219,30 @@ impl MediaRouter {
     pub fn set_policy(&mut self, policy: Policy) { self.policy = policy; }
 
     /// 登记同一音轨的候选地址（已按优先级排序），返回不透明的本地播放地址令牌。
+    /// 登记同一音轨的候选地址（已按优先级排序），返回不透明的本地播放地址令牌。
+    /// `context` 由 Provider 给出：代理按它附加 Referer、声明媒体类型；普通输入不能决定请求头。
+    pub fn register_until(&self, urls: Vec<Url>, deadline: Option<std::time::Instant>, context: MediaContext) -> Result<Uuid, String> {
+        if urls.is_empty() { return Err("没有可用的音源地址".to_owned()); }
+        self.insert(urls, false, deadline, context)
+    }
+
+    /// 视频预览只有一个地址，不做换节点与续传（B 站专属）。
+    pub fn register_video(&self, upstream: Url, context: MediaContext) -> Result<Uuid, String> {
+        self.insert(vec![upstream], true, None, context)
+    }
+
     #[cfg(test)]
     pub fn register(&self, urls: Vec<Url>) -> Result<Uuid, String> {
-        self.register_until(urls, None)
+        self.register_until(urls, None, test_context("audio/mp4"))
     }
 
-    /// 自动恢复登记候选：`deadline` 是这一轮恢复的整体截止时间，期间的换节点与续传都不得超出。
-    pub fn register_until(&self, urls: Vec<Url>, deadline: Option<std::time::Instant>) -> Result<Uuid, String> {
-        if urls.is_empty() { return Err("没有可用的音源地址".to_owned()); }
-        self.insert(urls, false, deadline)
-    }
-
-    /// 视频预览只有一个地址，不做换节点与续传。
-    pub fn register_video(&self, upstream: Url) -> Result<Uuid, String> {
-        self.insert(vec![upstream], true, None)
-    }
-
-    fn insert(&self, urls: Vec<Url>, video: bool, deadline: Option<std::time::Instant>) -> Result<Uuid, String> {
+    fn insert(&self, urls: Vec<Url>, video: bool, deadline: Option<std::time::Instant>, context: MediaContext) -> Result<Uuid, String> {
         let token = Uuid::new_v4();
         let (revoked, _) = watch::channel(false);
         let state = Arc::new(SourceState {
             urls: urls.into(),
             video,
+            context,
             revoked,
             preferred: AtomicUsize::new(0),
             next_seq: AtomicU64::new(0),
@@ -315,6 +319,12 @@ impl MediaRouter {
     }
 }
 
+/// 测试用请求上下文：B 站形态的 Referer，媒体类型按场景指定。
+#[cfg(test)]
+fn test_context(content_type: &str) -> MediaContext {
+    MediaContext { referer: Some("https://www.bilibili.com/".into()), content_type: content_type.to_owned() }
+}
+
 /// 只转发这些响应头；其余（尤其上游 Set-Cookie）一律丢弃。
 pub const FORWARDED_HEADERS: [http::HeaderName; 3] = [
     http::header::CONTENT_LENGTH,
@@ -329,7 +339,7 @@ pub fn is_acceptable_upstream(status: StatusCode) -> bool {
 
 /// 音频与视频共用的下游响应头：统一内容类型；上游对 206 没有声明 Range 支持时补上
 /// `Accept-Ranges`，其余只转发白名单内的头。
-fn media_head(response: &reqwest::Response, content_type: &'static str) -> http::response::Builder {
+fn media_head(response: &reqwest::Response, content_type: &str) -> http::response::Builder {
     let mut head = Response::builder().status(response.status());
     if response.status().is_success() {
         head = head.header(http::header::CONTENT_TYPE, content_type);
@@ -349,14 +359,15 @@ fn media_head(response: &reqwest::Response, content_type: &'static str) -> http:
 #[derive(Clone)]
 struct Upstream {
     client: Client,
-    referer: String,
     source: Arc<SourceState>,
 }
 
 impl Upstream {
     fn request(&self, method: Method, index: usize, range: Option<HeaderValue>) -> reqwest::RequestBuilder {
-        let mut request = self.client.request(method, self.source.urls[index].clone())
-            .header(http::header::REFERER, self.referer.clone());
+        let mut request = self.client.request(method, self.source.urls[index].clone());
+        if let Some(referer) = &self.source.context.referer {
+            request = request.header(http::header::REFERER, referer.clone());
+        }
         if let Some(range) = range {
             request = request.header(http::header::RANGE, range);
         }
@@ -792,18 +803,15 @@ async fn proxy_media(
     if source.video != video { return Err(StatusCode::NOT_FOUND); }
     let seq = source.next_seq.fetch_add(1, Ordering::Relaxed);
     let range = headers.get(http::header::RANGE).cloned();
-    let upstream = Upstream { client: router.client.clone(), referer: router.referer.clone(), source };
+    let upstream = Upstream { client: router.client.clone(), source };
     let is_head = method == Method::HEAD;
 
     if video {
         // Media3 omits Range for the initial read. Request a seekable response from the video CDN.
         let range = range.unwrap_or_else(|| HeaderValue::from_static("bytes=0-"));
-        let response = upstream.client.request(method, upstream.source.urls[0].clone())
-            .header(http::header::REFERER, upstream.referer.clone())
-            .header(http::header::RANGE, range)
-            .send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let response = upstream.request(method, 0, Some(range)).send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
         if !is_acceptable_upstream(response.status()) { return Err(StatusCode::BAD_GATEWAY); }
-        let head = media_head(&response, "video/mp4");
+        let head = media_head(&response, &upstream.source.context.content_type);
         return head.body(Body::from_stream(response.bytes_stream())).map_err(|_| StatusCode::BAD_GATEWAY);
     }
 
@@ -820,7 +828,7 @@ async fn proxy_media(
     let span = if is_head || !response.status().is_success() { None } else { byte_range(&response) };
     let etag = if is_head { None } else { strong_etag(response.headers()).cloned() };
     let first_chunk = !is_head && response.status().is_success();
-    let head = media_head(&response, "audio/mp4");
+    let head = media_head(&response, &upstream.source.context.content_type);
     let forward = Forward {
         upstream,
         index,
@@ -1048,7 +1056,7 @@ mod tests {
 
     /// 登记本地节点并启动代理。
     async fn proxy_for(nodes: &[&Node]) -> Proxy {
-        let mut router = MediaRouter::new(Client::new(), "https://www.bilibili.com/");
+        let mut router = MediaRouter::new(Client::new());
         router.set_policy(quick_policy());
         router.register(nodes.iter().map(|node| node.url()).collect()).unwrap();
         Proxy::start(router)
@@ -1095,7 +1103,7 @@ mod tests {
         // 没有进程监听的端口：连接被拒同样换节点。
         let data = sample(512);
         let b = node(data.clone(), None, |_, _| Reply::File).await;
-        let mut router = MediaRouter::new(Client::new(), "https://www.bilibili.com/");
+        let mut router = MediaRouter::new(Client::new());
         router.set_policy(quick_policy());
         let token = router.register(vec![closed_port(), b.url()]).unwrap();
         let proxy = Proxy::start(router);
@@ -1226,7 +1234,7 @@ mod tests {
         // 首次打开的尝试次数受策略限制。
         let a = node(data.clone(), None, |_, _| Reply::Status(403)).await;
         let b = node(data.clone(), None, |_, _| Reply::File).await;
-        let mut limited = MediaRouter::new(Client::new(), "https://www.bilibili.com/");
+        let mut limited = MediaRouter::new(Client::new());
         limited.set_policy(Policy { open_attempts: 1, ..quick_policy() });
         let token = limited.register(vec![a.url(), b.url()]).unwrap();
         let proxy = Proxy::start(limited);
@@ -1258,7 +1266,7 @@ mod tests {
 
         // 视频预览：没有 Range 时请求 bytes=0-，断流不续传。
         let v = node(data.clone(), None, |hit, _| if hit == 1 { Reply::Truncate(300) } else { Reply::File }).await;
-        let video = proxy.router.register_video(v.url()).unwrap();
+        let video = proxy.router.register_video(v.url(), test_context("video/mp4")).unwrap();
         let path = format!("/video/{video}.mp4");
         let (_, _, body) = proxy.get(&path, None).await;
         assert!(body.is_err());
@@ -1270,9 +1278,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn m14_concurrent_range_requests_track_offsets_independently() {
         let data = sample(4096);
-        // 两个请求各断流一次；续传请求（第 3、4 次命中）正常返回。
-        let a = node(data.clone(), None, |hit, range| match hit {
-            1 | 2 => Reply::Truncate(if range == Some((0, None)) { 300 } else { 200 }),
+        // 调度可能让第一个请求的续传先于第二个初始请求到达，按范围判断初始请求。
+        let a = node(data.clone(), None, |_, range| match range {
+            Some((0, None)) => Reply::Truncate(300),
+            Some((500, None)) => Reply::Truncate(200),
             _ => Reply::File,
         }).await;
         let proxy = proxy_for(&[&a]).await;
@@ -1284,9 +1293,9 @@ mod tests {
         );
         assert_eq!(first.2.unwrap(), data[..]);
         assert_eq!(second.2.unwrap(), data[500..]);
-        let mut resumes: Vec<String> = a.ranges().into_iter().skip(2).collect();
-        resumes.sort();
-        assert_eq!(resumes, ["bytes=300-4095", "bytes=700-4095"]);
+        let mut requests = a.ranges();
+        requests.sort();
+        assert_eq!(requests, ["bytes=0-", "bytes=300-4095", "bytes=500-", "bytes=700-4095"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1294,7 +1303,7 @@ mod tests {
         let data = sample(1024);
         // 原地址断流后的重连一直不响应：续传在等待响应头时被撤销。
         let a = node(data, None, |hit, _| if hit == 1 { Reply::Truncate(100) } else { Reply::Hang }).await;
-        let mut router = MediaRouter::new(Client::new(), "https://www.bilibili.com/");
+        let mut router = MediaRouter::new(Client::new());
         router.set_policy(Policy { attempt_timeout: Duration::from_secs(2), resume_budget: Duration::from_secs(2), ..quick_policy() });
         let token = router.register(vec![a.url()]).unwrap();
         let proxy = Proxy::start(router);
@@ -1354,7 +1363,7 @@ mod tests {
                 assert!(!tracks.is_empty());
                 let first = &tracks[0];
                 assert!(first.urls.len() >= 2, "最低码率音轨应有备用地址");
-                let mut router = MediaRouter::new(client.clone(), crate::source::REFERER);
+                let mut router = MediaRouter::new(client.clone());
                 router.set_policy(quick_policy());
                 let token = router.register(first.urls.clone()).unwrap();
                 let proxy = Proxy::start(router.clone());
@@ -1381,7 +1390,7 @@ mod tests {
                 // 逐个候选单独探测：记录哪些地址在当前策略下可直接使用（例如重定向会被拒绝）。
                 let mut healthy = Vec::new();
                 for url in &first.urls {
-                    let mut single = MediaRouter::new(client.clone(), crate::source::REFERER);
+                    let mut single = MediaRouter::new(client.clone());
                     single.set_policy(quick_policy());
                     let probe = single.register(vec![url.clone()]).unwrap();
                     let proxy = Proxy::start(single.clone());
@@ -1395,7 +1404,7 @@ mod tests {
                 // 首个候选不可达时在同一音轨内换节点，下游只看到成功响应。
                 // 只带上刚才探测可用的地址：返回 302 的地址会占掉首次连接的尝试次数。
                 assert!(!healthy.is_empty(), "至少应有一个可直接使用的候选");
-                let mut failover = MediaRouter::new(client.clone(), crate::source::REFERER);
+                let mut failover = MediaRouter::new(client.clone());
                 failover.set_policy(quick_policy());
                 let mut urls = vec![closed_port()];
                 urls.extend(healthy);
@@ -1412,7 +1421,7 @@ mod tests {
 
     #[test]
     fn token_register_lookup_revoke() {
-        let r = MediaRouter::new(reqwest::Client::new(), "https://www.bilibili.com/");
+        let r = MediaRouter::new(reqwest::Client::new());
         let url = Url::parse("https://cdn.bilivideo.com/a.m4s").unwrap();
         let backup = Url::parse("https://mcdn.bilivideo.cn/a.m4s").unwrap();
         assert!(r.register(vec![]).is_err());
@@ -1425,7 +1434,7 @@ mod tests {
         assert_eq!(r.lookup(&token), None);
         assert_eq!(r.outcome(&token), None);
         r.revoke(None); // 无令牌撤销不 panic
-        let video = r.register_video(url.clone()).unwrap();
+        let video = r.register_video(url.clone(), test_context("video/mp4")).unwrap();
         assert_eq!(r.lookup(&video), Some((url, true)));
         assert_eq!(r.video_url(12345, video), format!("http://127.0.0.1:12345/video/{video}.mp4"));
     }
@@ -1564,7 +1573,7 @@ mod tests {
         });
         let data = sample(4096);
         let backup = node(data, Some("\"v1\""), |_, _| Reply::File).await;
-        let mut router = MediaRouter::new(Client::new(), "https://www.bilibili.com/");
+        let mut router = MediaRouter::new(Client::new());
         router.set_policy(quick_policy());
         let token = router.register(vec![upstream, backup.url()]).unwrap();
         let proxy = Proxy::start(router);
@@ -1599,7 +1608,7 @@ mod tests {
             b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1048575/1048576\r\nContent-Length: 1048576\r\n\r\n",
             vec![7u8; 65536],
         ).await;
-        let mut router = MediaRouter::new(Client::new(), "https://www.bilibili.com/");
+        let mut router = MediaRouter::new(Client::new());
         router.set_policy(quick_policy());
         let token = router.register(vec![upstream]).unwrap();
         let proxy = Proxy::start(router);
@@ -1624,7 +1633,7 @@ mod tests {
         // Content-Range 起点大于终点：不做任何字节数推算，不续传，也不 panic。
         let head = "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes 5000-1000/10000\r\n\r\n".to_owned();
         let upstream = one_shot_upstream(head, vec![0u8; 3]).await;
-        let mut router = MediaRouter::new(Client::new(), "https://www.bilibili.com/");
+        let mut router = MediaRouter::new(Client::new());
         router.set_policy(quick_policy());
         let token = router.register(vec![upstream.clone()]).unwrap();
         let proxy = Proxy::start(router);
@@ -1655,7 +1664,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn completion_order_does_not_override_newer_reads() {
-        let router = MediaRouter::new(Client::new(), "https://www.bilibili.com/");
+        let router = MediaRouter::new(Client::new());
         let url = Url::parse("https://cdn.bilivideo.com/test").unwrap();
         let token = router.register(vec![url.clone()]).unwrap();
         let state = router.source(&token).unwrap();
@@ -1743,7 +1752,7 @@ mod tests {
         // 上游声明 bytes 0-99，却发了 150 字节且不带 Content-Length：只把声明的 100 字节交给下游，并记为协议异常。
         let head = "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes 0-99/1000\r\n\r\n".to_owned();
         let upstream = one_shot_upstream(head, sample(150)).await;
-        let mut router = MediaRouter::new(Client::new(), "https://www.bilibili.com/");
+        let mut router = MediaRouter::new(Client::new());
         router.set_policy(quick_policy());
         let token = router.register(vec![upstream.clone()]).unwrap();
         let proxy = Proxy::start(router);
@@ -1767,9 +1776,9 @@ mod tests {
 
         // 自动恢复登记的令牌带有本轮截止时间：单次等待不得超过它。
         let a = node(Vec::new(), None, |_, _| Reply::Hang).await;
-        let mut router = MediaRouter::new(Client::new(), "https://www.bilibili.com/");
+        let mut router = MediaRouter::new(Client::new());
         router.set_policy(Policy { attempt_timeout: Duration::from_secs(2), ..quick_policy() });
-        let token = router.register_until(vec![a.url()], Some(std::time::Instant::now() + Duration::from_millis(150))).unwrap();
+        let token = router.register_until(vec![a.url()], Some(std::time::Instant::now() + Duration::from_millis(150)), test_context("audio/mp4")).unwrap();
         let proxy = Proxy::start(router);
         let started = std::time::Instant::now();
         let (status, _, _) = proxy.get(&proxy.audio(token), None).await;
@@ -1778,9 +1787,9 @@ mod tests {
 
         // 播放器就绪后解除截止时间，之后的请求只受默认预算约束。
         let c = node(data, None, |_, _| Reply::File).await;
-        let mut router = MediaRouter::new(Client::new(), "https://www.bilibili.com/");
+        let mut router = MediaRouter::new(Client::new());
         router.set_policy(quick_policy());
-        let token = router.register_until(vec![c.url()], Some(std::time::Instant::now() + Duration::from_millis(100))).unwrap();
+        let token = router.register_until(vec![c.url()], Some(std::time::Instant::now() + Duration::from_millis(100)), test_context("audio/mp4")).unwrap();
         let proxy = Proxy::start(router);
         tokio::time::sleep(Duration::from_millis(150)).await;
         let (status, _, _) = proxy.get(&proxy.audio(token), None).await;
@@ -1831,7 +1840,7 @@ mod tests {
     async fn m28_partial_responses_declare_accept_ranges_for_audio_and_video() {
         let data = Arc::new(sample(1024));
         let audio = node(Vec::new(), None, ranged_reply(data.clone())).await;
-        let mut router = MediaRouter::new(Client::new(), "https://www.bilibili.com/");
+        let mut router = MediaRouter::new(Client::new());
         router.set_policy(quick_policy());
         let token = router.register(vec![audio.url()]).unwrap();
         let proxy = Proxy::start(router);
@@ -1841,7 +1850,7 @@ mod tests {
         assert_eq!(headers.get(http::header::CONTENT_TYPE).and_then(|value| value.to_str().ok()), Some("audio/mp4"));
 
         let video = node(Vec::new(), None, ranged_reply(data)).await;
-        let token = proxy.router.register_video(video.url()).unwrap();
+        let token = proxy.router.register_video(video.url(), test_context("video/mp4")).unwrap();
         let (status, headers, _) = proxy.get(&format!("/video/{token}.mp4"), Some("bytes=0-")).await;
         assert_eq!(status, 206);
         assert_eq!(headers.get(http::header::ACCEPT_RANGES).and_then(|value| value.to_str().ok()), Some("bytes"), "视频 206 同样声明支持 Range");

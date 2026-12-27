@@ -9,40 +9,63 @@
 //!     这里统一对外用 `i64`/`i32`（会话号、cid、entry_id 都远小于 i64 上限）。
 
 use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(target_os = "android")]
+#[jni::jni_mangle("app.musea.player.MuseaApp")]
+pub fn initVerifier<'local>(
+    mut env: jni::EnvUnowned<'local>,
+    _app: jni::objects::JObject<'local>,
+    context: jni::objects::JObject<'local>,
+) {
+    env.with_env(|env| rustls_platform_verifier::android::init_with_env(env, context))
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+}
+
 use musea_core::engine::{Engine, PlaybackView};
 use musea_core::error::Error;
 use musea_core::discovery;
-use musea_core::search;
-use musea_core::session::{PlayOrder as CorePlayOrder, PlayState as CorePlayState, QueueItem as CoreQueueItem, Track as CoreTrack};
+use musea_core::provider::bilibili;
+use musea_core::session::{PlayOrder as CorePlayOrder, PlayState as CorePlayState, QueueItem as CoreQueueItem, Track as CoreTrack, TrackKey as CoreTrackKey};
 use uniffi::{Enum, Object, Record};
 
 uniffi::setup_scaffolding!();
 
 // ---------- 数据类型 ----------
 
+/// 统一歌曲模型：来源插件 + 平台资源 ID（`provider:source_id`）。
 #[derive(Record)]
 pub struct Track {
-    pub bvid: String,
-    pub cid: i64,
-    /// 展示用标题；多分 P 时是「视频标题 · 分 P 名」。
+    /// 来源插件 ID：`bilibili` / `qqmusic` / `netease`。
+    pub provider: String,
+    /// 平台内资源 ID；B 站为 `BV 号:CID`，`CID` 为 0 表示历史上未指定分 P。
+    pub source_id: String,
+    /// 展示用标题；B 站多分 P 时是「视频标题 · 分 P 名」。
     pub title: String,
-    /// 视频本身的标题；从本地数据恢复的旧条目可能没有。
-    pub video_title: Option<String>,
     pub artist: String,
     pub cover: String,
+    /// 所属合集：音乐平台为专辑，B 站多分 P 视频为视频标题。
+    pub album: Option<String>,
+    pub duration_ms: Option<u64>,
 }
 
 impl From<CoreTrack> for Track {
     fn from(value: CoreTrack) -> Self {
-        Self { bvid: value.bvid, cid: value.cid as i64, title: value.title, video_title: value.video_title, artist: value.artist, cover: value.cover }
+        Self {
+            provider: value.key.provider, source_id: value.key.source_id, title: value.title,
+            artist: value.artist, cover: value.cover, album: value.album, duration_ms: value.duration_ms,
+        }
     }
 }
 
 impl From<Track> for CoreTrack {
     fn from(value: Track) -> Self {
-        Self { bvid: value.bvid, cid: value.cid as u64, title: value.title, video_title: value.video_title, artist: value.artist, cover: value.cover }
+        Self {
+            key: CoreTrackKey { provider: value.provider, source_id: value.source_id },
+            title: value.title, artist: value.artist, cover: value.cover, album: value.album, duration_ms: value.duration_ms,
+        }
     }
 }
+
+
 
 #[derive(Record)]
 pub struct QueueItem {
@@ -147,17 +170,24 @@ pub struct VideoQueue {
 
 #[derive(Record)]
 pub struct SearchItem {
-    pub bvid: String,
+    /// 来源插件 ID。
+    pub provider: String,
+    /// 资源类型编码（0 单曲 / 4 视频）。
+    pub kind: u8,
+    /// 平台内资源 ID；B 站视频即 BV 号。
+    pub id: String,
+    /// 可收藏的资源键（`provider:source_id`）；不可收藏时为空。
+    pub key: String,
     pub title: String,
     pub author: String,
     pub cover: String,
-    /// B 站给出的格式化时长（如 "2:42:02"），不是秒数。
+    /// 平台给出的格式化时长（如 "2:42:02"），不是秒数。
     pub duration: String,
 }
 
-impl From<search::Item> for SearchItem {
-    fn from(value: search::Item) -> Self {
-        Self { bvid: value.bvid, title: value.title, author: value.author, cover: value.cover, duration: value.duration }
+impl From<musea_core::SearchItem> for SearchItem {
+    fn from(value: musea_core::SearchItem) -> Self {
+        Self { provider: value.provider, kind: value.kind, id: value.id, key: value.key, title: value.title, author: value.author, cover: value.cover, duration: value.duration }
     }
 }
 
@@ -172,6 +202,47 @@ pub struct Artist {
     pub name: String,
     /// 一句标签，如「华语流行」「UP 主」。
     pub tag: String,
+}
+
+/// 设置页「账号」分类的一行。
+#[derive(Record)]
+pub struct AccountRow {
+    pub provider: String,
+    pub name: String,
+    pub avatar: String,
+    /// 用户可见的状态文案（未登录 / 登录中 / 已过期）；已登录为空。
+    pub state: String,
+    pub preferred: bool,
+}
+
+impl From<musea_core::AccountRow> for AccountRow {
+    fn from(value: musea_core::AccountRow) -> Self {
+        Self { provider: value.provider, name: value.name, avatar: value.avatar, state: value.state, preferred: value.preferred }
+    }
+}
+
+/// 音源插件状态。
+#[derive(Record)]
+pub struct ProviderStatus {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+    /// 0 未登录 / 1 登录中 / 2 已登录 / 3 已过期。
+    pub account: u8,
+    pub signed_in: bool,
+    pub active: bool,
+    pub notice: String,
+    pub capabilities: Vec<u8>,
+}
+
+impl From<musea_core::ProviderStatus> for ProviderStatus {
+    fn from(value: musea_core::ProviderStatus) -> Self {
+        Self {
+            id: value.id, name: value.name, description: value.description, enabled: value.enabled,
+            account: value.account, signed_in: value.signed_in, active: value.active, notice: value.notice, capabilities: value.capabilities,
+        }
+    }
 }
 
 #[derive(Record)]
@@ -204,6 +275,11 @@ pub struct QueuePlayback {
     pub playback: Playback,
 }
 
+#[uniffi::export]
+pub fn select_feed(request:String)->String {
+    musea_core::home::select_feed(&request)
+}
+
 #[derive(Enum)]
 pub enum PlayOrder {
     Sequential,
@@ -228,6 +304,18 @@ pub enum MuseaError {
     NoAudio { detail: String },
     NoVideo { detail: String },
     NoPart { detail: String },
+    /// 音源插件已关闭。`name` 是插件展示名。
+    ProviderDisabled { name: String, detail: String },
+    /// 需要登录对应平台。
+    LoginRequired { name: String, detail: String },
+    /// 登录已过期。
+    LoginExpired { name: String, detail: String },
+    /// 当前资源没有播放权限。
+    PermissionDenied { detail: String },
+    /// 当前资源仅支持试听。
+    PreviewOnly { detail: String },
+    /// 当前客户端或平台授权不支持。
+    Unsupported { detail: String },
     Network { detail: String },
     Storage { detail: String },
     Internal { detail: String },
@@ -243,6 +331,12 @@ impl From<Error> for MuseaError {
             Error::NoAudio => Self::NoAudio { detail },
             Error::NoVideo => Self::NoVideo { detail },
             Error::NoPart => Self::NoPart { detail },
+            Error::ProviderDisabled(name) => Self::ProviderDisabled { name, detail },
+            Error::LoginRequired(name) => Self::LoginRequired { name, detail },
+            Error::LoginExpired(name) => Self::LoginExpired { name, detail },
+            Error::PermissionDenied => Self::PermissionDenied { detail },
+            Error::PreviewOnly => Self::PreviewOnly { detail },
+            Error::Unsupported(_) => Self::Unsupported { detail },
             Error::Network(_) => Self::Network { detail },
             Error::Storage(_) => Self::Storage { detail },
             Error::Internal(_) => Self::Internal { detail },
@@ -259,6 +353,12 @@ impl std::fmt::Display for MuseaError {
             | Self::NoAudio { detail }
             | Self::NoVideo { detail }
             | Self::NoPart { detail }
+            | Self::ProviderDisabled { detail, .. }
+            | Self::LoginRequired { detail, .. }
+            | Self::LoginExpired { detail, .. }
+            | Self::PermissionDenied { detail }
+            | Self::PreviewOnly { detail }
+            | Self::Unsupported { detail }
             | Self::Network { detail }
             | Self::Storage { detail }
             | Self::Internal { detail } => detail,
@@ -269,6 +369,10 @@ impl std::fmt::Display for MuseaError {
 
 fn poisoned() -> MuseaError {
     MuseaError::Internal { detail: "内部错误：播放状态的锁已被破坏".into() }
+}
+
+fn track_key(key: &str) -> Result<CoreTrackKey, MuseaError> {
+    CoreTrackKey::parse(key).ok_or_else(|| MuseaError::Internal { detail: format!("无效的资源键：{key}") })
 }
 
 // ---------- 播放库 ----------
@@ -299,6 +403,20 @@ impl PlayerLibrary {
     }
 
     #[uniffi::method]
+    pub fn enqueue_catalog(&self, track: Track) -> Result<QueueSnapshot, MuseaError> {
+        Ok(self.lock()?.enqueue_catalog(track.into())?.into())
+    }
+
+    pub fn play_favorites_from(&self, provider: String) -> Result<QueuePlayback, MuseaError> {
+        let (snapshot, playback) = self.lock()?.play_favorites_from(&provider)?;
+        Ok(QueuePlayback { snapshot: snapshot.into(), playback: playback.into() })
+    }
+
+    pub fn play_tracks(&self, tracks: Vec<Track>) -> Result<QueuePlayback, MuseaError> {
+        let (snapshot, playback) = self.lock()?.play_songs(tracks.into_iter().map(Into::into).collect())?;
+        Ok(QueuePlayback { snapshot: snapshot.into(), playback: playback.into() })
+    }
+
     pub fn play_video(&self, input: String) -> Result<QueuePlayback, MuseaError> {
         let (snapshot, playback) = self.lock()?.play_video(&input)?;
         Ok(QueuePlayback { snapshot: snapshot.into(), playback: playback.into() })
@@ -434,21 +552,27 @@ impl PlayerLibrary {
     }
 
     #[uniffi::method]
-    pub fn remove_favorite(&self, bvid: String, cid: i64) -> Result<(), MuseaError> {
-        self.lock()?.remove_favorite(&bvid, cid as u64)?;
+    pub fn remove_favorite(&self, key: String) -> Result<(), MuseaError> {
+        self.lock()?.remove_favorite(&track_key(&key)?)?;
         Ok(())
     }
 
     #[uniffi::method]
-    pub fn is_favorite(&self, bvid: String, cid: i64) -> Result<bool, MuseaError> {
-        Ok(self.lock()?.is_favorite(&bvid, cid as u64)?)
+    pub fn is_favorite(&self, key: String) -> Result<bool, MuseaError> {
+        Ok(self.lock()?.is_favorite(&track_key(&key)?)?)
     }
 
     /// 播放收藏里的某一首：整个收藏列表入队，从这首开始。
     #[uniffi::method]
-    pub fn play_favorite(&self, bvid: String, cid: i64) -> Result<QueuePlayback, MuseaError> {
-        let (snapshot, playback) = self.lock()?.play_favorite(&bvid, cid as u64)?;
+    pub fn play_favorite(&self, key: String) -> Result<QueuePlayback, MuseaError> {
+        let (snapshot, playback) = self.lock()?.play_favorite(&track_key(&key)?)?;
         Ok(QueuePlayback { snapshot: snapshot.into(), playback: playback.into() })
+    }
+
+    /// 最近播放，最近的在前。
+    #[uniffi::method]
+    pub fn recent(&self) -> Result<Vec<Track>, MuseaError> {
+        Ok(self.lock()?.recent(musea_core::store::RECENT_LIMIT)?.into_iter().map(Into::into).collect())
     }
 
     #[uniffi::method]
@@ -483,6 +607,49 @@ impl PlayerLibrary {
         Ok(self.lock()?.remove_duplicates()?.into())
     }
 
+    #[uniffi::method]
+    pub fn curated_mode(&self) -> Result<String, MuseaError> {
+        Ok(self.lock()?.curated_mode()?)
+    }
+
+    #[uniffi::method]
+    pub fn set_curated_mode(&self, mode: String) -> Result<(), MuseaError> {
+        Ok(self.lock()?.set_curated_mode(&mode)?)
+    }
+
+    #[uniffi::method]
+    pub fn sync_sources(&self) -> Result<(), MuseaError> {
+        self.lock()?.sync_sources();
+        Ok(())
+    }
+
+    #[uniffi::method]
+    pub fn play_recent(&self, key: String) -> Result<QueuePlayback, MuseaError> {
+        let key = track_key(&key)?;
+        let (snapshot, playback) = self.lock()?.play_recent(&key)?;
+        Ok(QueuePlayback { snapshot: snapshot.into(), playback: playback.into() })
+    }
+
+    #[uniffi::method]
+    pub fn preferred_provider(&self) -> Result<String, MuseaError> {
+        Ok(self.lock()?.preferred_name_provider()?)
+    }
+
+    pub fn set_preferred_provider(&self, id: String) -> Result<(), MuseaError> {
+        Ok(self.lock()?.set_preferred_name_provider(&id)?)
+    }
+
+    pub fn providers(&self) -> Result<Vec<ProviderStatus>, MuseaError> {
+        Ok(self.lock()?.providers().into_iter().map(musea_core::to_ffi_status).map(ProviderStatus::from).collect())
+    }
+
+    /// 启用或关闭音源插件。关闭只隐藏来源，不删除任何本地数据。
+    #[uniffi::method]
+    pub fn set_provider_enabled(&self, id: String, enabled: bool) -> Result<(), MuseaError> {
+        self.lock()?.set_provider_enabled(&id, enabled)?;
+        Ok(())
+    }
+
     /// 把当前队列存成歌单，返回歌单 id。
     #[uniffi::method]
     pub fn save_playlist(&self, name: String) -> Result<i64, MuseaError> {
@@ -507,34 +674,30 @@ impl PlayerLibrary {
     }
 }
 
-#[derive(Record)]
-pub struct HomeCandidate {
-    pub id: String,
-    pub title: String,
-    pub bundled: bool,
-    pub personal: bool,
-}
-
-#[derive(Record)]
-pub struct HomeBatch {
-    pub ids: Vec<String>,
-    pub recent: Vec<String>,
-    pub heroes: Vec<String>,
-}
-
+/// 从统一歌曲模型取 B 站视频的 BV 号；不是 B 站视频时为 None。
+/// 选集、分享链接等仍是 B 站专属功能，宿主用它驱动这些入口。
 #[uniffi::export]
-pub fn home_batch(rows: Vec<HomeCandidate>, recent: Vec<String>, heroes: Vec<String>, current: Vec<String>) -> HomeBatch {
-    let rows = rows.into_iter().map(|r| musea_core::HomeCandidate {
-        id: r.id, title: r.title, bundled: r.bundled, personal: r.personal,
-    }).collect();
-    let batch = musea_core::home::home_batch(rows, recent, heroes, current);
-    HomeBatch { ids: batch.ids, recent: batch.recent, heroes: batch.heroes }
+pub fn track_bvid(track: Track) -> Option<String> {
+    (track.provider == musea_core::provider::ids::BILIBILI)
+        .then(|| bilibili::parse_episode_id(&track.source_id).map(|(bvid, _)| bvid.to_owned())).flatten()
+}
+
+/// B 站视频的分 P CID；不是 B 站视频时为 0。
+#[uniffi::export]
+pub fn track_cid(track: Track) -> i64 {
+    bilibili::parse_episode_id(&track.source_id).filter(|_| track.provider == musea_core::provider::ids::BILIBILI).map_or(0, |(_, cid)| cid as i64)
 }
 
 /// 内置的起始推荐，不访问网络。
 #[uniffi::export]
 pub fn starter_picks() -> Vec<SearchItem> {
-    discovery::starter_picks().into_iter().map(Into::into).collect()
+    discovery::starter_picks().into_iter().map(|row| SearchItem {
+        provider: musea_core::provider::ids::BILIBILI.to_owned(),
+        kind: musea_core::provider::ResourceKind::Video.code(),
+        id: row.bvid.clone(),
+        key: CoreTrackKey::new(musea_core::provider::ids::BILIBILI, bilibili::episode_id(&row.bvid, 0)).to_string(),
+        title: row.title, author: row.author, cover: row.cover, duration: row.duration,
+    }).collect()
 }
 
 /// 内置的起始艺人，不访问网络。
@@ -556,6 +719,8 @@ pub struct Caption {
     pub ms: i64,
     pub end_ms: i64,
     pub text: String,
+    #[uniffi(default = None)]
+    pub translation: Option<String>,
 }
 #[derive(Record)]
 pub struct Captions {
@@ -563,6 +728,21 @@ pub struct Captions {
     pub needs_login: bool,
     pub lines: Vec<Caption>,
 }
+impl From<musea_core::Subtitles> for Captions {
+    fn from(data: musea_core::Subtitles) -> Self {
+        Self {
+            language: data.language,
+            needs_login: data.needs_login,
+            lines: data.lines.into_iter().map(|v| Caption {
+                ms: v.ms as i64,
+                end_ms: v.end_ms as i64,
+                text: v.text,
+                translation: (!v.translation.is_empty()).then_some(v.translation),
+            }).collect(),
+        }
+    }
+}
+
 #[derive(Record)]
 pub struct Reply {
     pub id: String,
@@ -585,6 +765,16 @@ pub struct LoginCode {
     pub cells: Vec<u8>,
 }
 
+#[derive(Enum)]
+pub enum CatalogKind { Daily, Recommend, Playlist, Charts, Chart }
+
+#[uniffi::export]
+pub fn saved_cache_tag(id:String, mut saved:Vec<u8>) -> String {
+    let tag=musea_core::VideoSearch::saved_cache_tag(&id,&saved);
+    saved.fill(0);
+    tag
+}
+
 #[derive(Object)]
 pub struct VideoSearch {
     worker: Mutex<Box<musea_core::VideoSearch>>,
@@ -601,28 +791,84 @@ impl VideoSearch {
         Ok(Arc::new(Self { worker: Mutex::new(musea_core::new_video_search()?) }))
     }
 
+    pub fn search_source(&self, id: String, term: String, page: i32) -> Result<SearchPage, MuseaError> {
+        if page < 1 { return Err(Error::InvalidInput.into()); }
+        let result = self.lock()?.search_provider(&term, page as u32, &id)?;
+        Ok(SearchPage { items: result.items.into_iter().map(Into::into).collect(), has_more: result.has_more })
+    }
+
+    pub fn catalog(&self, provider: String, kind: CatalogKind, key: String) -> Result<Vec<SearchItem>, MuseaError> {
+        let name = match kind {
+            CatalogKind::Daily => "daily", CatalogKind::Recommend => "recommend",
+            CatalogKind::Playlist => "playlist", CatalogKind::Charts => "charts", CatalogKind::Chart => "chart",
+        };
+        Ok(self.lock()?.music_browse(&provider, name, &key)?.into_iter().map(Into::into).collect())
+    }
+
+    pub fn recommended_artists(&self, provider:String, names:Vec<String>) -> Result<Vec<SearchItem>, MuseaError> {
+        Ok(self.lock()?.artist_cards(&provider, &names)?.into_iter().map(Into::into).collect())
+    }
+
+    pub fn performances(&self, provider:String, artists:Vec<String>, titles:Vec<String>, round:u32, video:bool) -> Result<Vec<SearchItem>, MuseaError> {
+        Ok(self.lock()?.performances(&provider,&artists,&titles,round,video)?.into_iter().map(Into::into).collect())
+    }
+
+    pub fn music_login(&self, id:String, attempt:i64) -> Result<String, MuseaError> {
+        Ok(self.lock()?.music_login(&id,attempt as u64)?)
+    }
+    pub fn music_poll(&self, attempt:i64) -> Result<String, MuseaError> {
+        Ok(self.lock()?.music_poll(attempt as u64)?)
+    }
+    pub fn music_commit(&self, attempt:i64) -> Result<String, MuseaError> {
+        Ok(self.lock()?.music_commit(attempt as u64)?)
+    }
+    pub fn music_logout(&self, provider:String) -> Result<(), MuseaError> {
+        Ok(self.lock()?.music_logout(&provider)?)
+    }
+    pub fn export_session(&self, provider:String) -> Result<Vec<u8>, MuseaError> {
+        Ok(self.lock()?.provider_session(&provider)?)
+    }
+    pub fn restore_provider(&self, provider:String, mut saved:Vec<u8>) -> Result<bool, MuseaError> {
+        let result=self.lock()?.restore_provider(&provider,&saved);
+        saved.fill(0);
+        Ok(result?)
+    }
+
     pub fn search_videos(&self, keyword: String, page: i32) -> Result<SearchPage, MuseaError> {
         let page = self.lock()?.search_videos(&keyword, page as u32)?;
-        Ok(SearchPage { items: page.items.into_iter().map(|v| SearchItem {
-            bvid:v.bvid, title:v.title, author:v.author, cover:v.cover, duration:v.duration
-        }).collect(), has_more: page.has_more })
+        Ok(SearchPage { items: page.items.into_iter().map(SearchItem::from).collect(), has_more: page.has_more })
     }
 
+    /// 音乐发现：只对已登录且启用的 B 站发起请求。
     pub fn discover(&self, seed: String) -> Result<Vec<SearchItem>, MuseaError> {
-        Ok(self.lock()?.discover(&seed)?.into_iter().map(|v| SearchItem {
-            bvid:v.bvid, title:v.title, author:v.author, cover:v.cover, duration:v.duration
-        }).collect())
+        Ok(self.lock()?.discover(&seed)?.into_iter().map(SearchItem::from).collect())
     }
 
+    /// 账号页各行（昵称、头像、登录状态）。凭证永不出现在这里。
+    pub fn accounts(&self, preferred: String) -> Result<Vec<AccountRow>, MuseaError> {
+        Ok(self.lock()?.accounts(&preferred)?.into_iter().map(AccountRow::from).collect())
+    }
+
+    /// 音乐 UP 主推荐：只对已登录且启用的 B 站发起请求。
     pub fn discover_artists(&self, seed: String) -> Result<Vec<Artist>, MuseaError> {
         Ok(self.lock()?.discover_artists(&seed)?.into_iter()
             .map(|v| Artist { name:v.name, tag:v.tag }).collect())
     }
 
     pub fn captions(&self, bvid: String, cid: i64) -> Result<Captions, MuseaError> {
-        let data = self.lock()?.subtitles(&bvid, cid as u64)?;
-        Ok(Captions { language: data.language, needs_login:data.needs_login, lines:data.lines.into_iter()
-            .map(|v| Caption { ms:v.ms as i64, end_ms:v.end_ms as i64, text:v.text }).collect() })
+        Ok(self.lock()?.subtitles(&bvid, cid as u64)?.into())
+    }
+
+    pub fn search_videos_by_provider(&self, provider: String, query: String) -> Result<Vec<SearchItem>, MuseaError> {
+        Ok(self.lock()?.music_browse(&provider, "videos", &query)?.into_iter().map(SearchItem::from).collect())
+    }
+
+    pub fn live_videos(&self, provider: String, artists: Vec<String>, round: u32) -> Result<Vec<SearchItem>, MuseaError> {
+        Ok(self.lock()?.live_videos(&provider, &artists, round)?.into_iter().map(SearchItem::from).collect())
+    }
+
+    pub fn music_lyrics(&self, key: String) -> Result<Captions, MuseaError> {
+        Ok(self.lock()?.music_lyrics(&key)?.into())
     }
 
     pub fn comments(&self, bvid: String, page: i32, root: i64) -> Result<Replies, MuseaError> {

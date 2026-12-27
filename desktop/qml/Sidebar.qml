@@ -12,7 +12,8 @@ Item {
     signal navigate(string page)
     signal showSavePlaylist(Item source)
     signal showSettings(Item source)
-    signal showAccount(Item source)
+    signal showPlugins(Item source)
+    readonly property bool online: (controller.activeAccounts ?? []).length > 0
 
     Theme { id: theme }
 
@@ -30,7 +31,7 @@ Item {
         anchors.bottomMargin: 12
         anchors.leftMargin: 16
         anchors.rightMargin: 16
-        spacing: 6
+        spacing: 3
 
         RowLayout {
             Layout.leftMargin: 7
@@ -55,8 +56,10 @@ Item {
             }
         }
 
-        NavItem { labelText: "首页"; symbol: "home"; isActive: side.page === "home"; onClicked: side.navigate("home") }
-        NavItem { labelText: "搜索"; symbol: "search"; isActive: side.page === "search"; onClicked: side.navigate("search") }
+        NavItem { labelText: "发现音乐"; symbol: "home"; isActive: side.page === "home"; onClicked: side.navigate("home") }
+        NavItem { visible: (side.controller.musicSources ?? []).length > 0; labelText: "排行榜"; symbol: "playing"; isActive: side.page === "rank"; onClicked: side.navigate("rank") }
+        NavItem { visible: side.controller.biliActive === true || (side.controller.musicSources ?? []).length > 0; labelText: (side.controller.musicSources ?? []).length ? (side.controller.biliActive ? "艺人与 UP 主" : "艺人") : "音乐 UP 主"; symbol: "account"; isActive: side.page === "creators"; onClicked: side.navigate("creators") }
+        NavItem { visible: side.controller.biliActive === true || (side.controller.musicSources ?? []).length > 0; labelText: "音乐现场"; symbol: "video"; isActive: side.page === "live"; onClicked: side.navigate("live") }
 
         Label {
             Layout.fillWidth: true
@@ -68,13 +71,33 @@ Item {
             Layout.leftMargin: 12
             Layout.bottomMargin: 4
         }
+        NavItem { labelText: "最近播放"; symbol: "disc"; isActive: side.page === "recent"; onClicked: side.navigate("recent") }
         NavItem { labelText: "我喜欢的音乐"; symbol: "heart"; isActive: side.page === "favorites"; onClicked: side.navigate("favorites") }
         NavItem { labelText: "本地歌单"; symbol: "library"; isActive: side.page === "library"; onClicked: side.navigate("library") }
 
+        Label {
+            visible: side.online
+            Layout.topMargin: 10
+            Layout.leftMargin: 12
+            text: "音乐来源"
+            color: theme.text2
+            font.pixelSize: theme.caption
+        }
+        Repeater {
+            model: side.controller.activeAccounts ?? []
+            delegate: NavItem {
+                required property var modelData
+                labelText: modelData.name
+                provider: modelData.id
+                symbol: "music"
+                isActive: side.page === "source:" + provider
+                onClicked: side.navigate("source:" + provider)
+            }
+        }
         RowLayout {
             Layout.fillWidth: true
             Layout.leftMargin: 12
-            Layout.topMargin: 16
+            Layout.topMargin: 10
             Label { text: "自建歌单"; font.pixelSize: theme.caption; font.weight: Font.Medium; color: theme.text2 }
             Item { Layout.fillWidth: true }
             Button {
@@ -161,7 +184,7 @@ Item {
                 objectName: "sidebarSettings"
                 labelText: "设置"
                 symbol: "settings"
-                Layout.preferredWidth: 84
+                Layout.preferredWidth: 74
                 horizontalPadding: 8
                 onClicked: side.showSettings(settingsButton)
                 Rectangle {
@@ -174,73 +197,14 @@ Item {
                 }
             }
 
-            ItemDelegate {
-                id: accountButton
-                objectName: "sidebarAccount"
-                Layout.fillWidth: true
-                Layout.preferredHeight: 40
-                Layout.preferredWidth: 118
-                horizontalPadding: 8
-                verticalPadding: 0
-                Accessible.name: "B 站账号：" + (side.controller.accountName || "未登录")
-                onClicked: side.showAccount(accountButton)
-                contentItem: RowLayout {
-                    spacing: 6
-                    Item {
-                        Layout.preferredWidth: 26
-                        Layout.preferredHeight: 26
-                        Rectangle {
-                            anchors.fill: parent
-                            radius: 13
-                            color: theme.accentSoft
-                            visible: avatar.status !== Image.Ready
-                            LineIcon {
-                                anchors.centerIn: parent
-                                width: 15
-                                height: 15
-                                name: "account"
-                                color: theme.accentDeep
-                            }
-                        }
-                        Image {
-                            id: avatar
-                            anchors.fill: parent
-                            source: side.controller.accountAvatar || ""
-                            sourceSize.width: 80
-                            asynchronous: true
-                            fillMode: Image.PreserveAspectCrop
-                            visible: status === Image.Ready
-                            layer.enabled: status === Image.Ready
-                            layer.effect: MultiEffect {
-                                autoPaddingEnabled: false
-                                maskEnabled: true
-                                maskSource: avatarMask
-                                // Keep fractional coverage at the rounded edge.
-                                maskThresholdMin: 0.5
-                                maskSpreadAtMin: 1
-                            }
-                        }
-                        Rectangle { id: avatarMask; anchors.fill: parent; radius: 13; antialiasing: true; visible: false; layer.enabled: true }
-                    }
-                    Label {
-                        Layout.fillWidth: true
-                        text: side.controller.accountName || "未登录"
-                        textFormat: Text.PlainText
-                        elide: Text.ElideRight
-                        font.pixelSize: theme.body
-                        color: theme.text1
-                    }
-                }
-                ToolTip.visible: hovered
-                ToolTip.text: side.controller.accountName ? ("B 站账号：" + side.controller.accountName) : "扫码登录 B 站并同步推荐与收藏"
-                background: Rectangle {
-                    color: parent.hovered ? theme.bgHover : "transparent"
-                    radius: 8
-                    border.width: parent.visualFocus ? 1 : 0
-                    border.color: theme.accentDeep
-                }
+            NavItem {
+                id: pluginButton
+                objectName: "sidebarPlugins"
+                labelText: "插件管理"
+                symbol: "playing"
+                horizontalPadding: 4
+                onClicked: side.showPlugins(pluginButton)
             }
         }
     }
-
 }

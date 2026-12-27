@@ -61,10 +61,15 @@ QString qstr(const rust::Str& value) {
     return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
 }
 
+/// 队列/收藏里的一首。`key` 是跨平台资源身份（provider:sourceId）；
+/// `bvid`/`cid` 只在 B 站视频上有值，驱动选集、字幕、评论与预览这些 B 站专属功能。
 struct Row {
     quint64 entryId = 0;
+    QString provider;
+    QString sourceId;
+    QString key;
     QString bvid;
-    quint64 cid = 0;
+    QString cid;
     QString title;
     QString artist;
     QString cover;
@@ -76,6 +81,9 @@ struct PlayInfo {
     QString state;
     quint64 session = 0;
     quint64 entryId = 0;
+    QString provider;
+    QString sourceId;
+    QString key;
     quint64 cid = 0;
     QString bvid;
     QString title;
@@ -129,13 +137,38 @@ QString windowsConfigDir() {
 
 #endif
 
+/// B 站资源 ID 形如 `BV 号:CID`；其余来源没有 BV 号与分 P。
+void fillBiliIdentity(Row& row) {
+    if (row.provider != QStringLiteral("bilibili")) return;
+    const auto colon = row.sourceId.indexOf(u':');
+    row.bvid = row.sourceId.left(colon);
+    row.cid = colon < 0 ? QString() : row.sourceId.mid(colon + 1);
+}
+
+Row toRow(quint64 entryId, const musea::Track& track) {
+    Row row;
+    row.entryId = entryId;
+    row.provider = qstr(track.provider);
+    row.sourceId = qstr(track.source_id);
+    row.key = row.provider + u':' + row.sourceId;
+    row.title = qstr(track.title);
+    row.artist = qstr(track.artist);
+    row.cover = qstr(track.cover);
+    fillBiliIdentity(row);
+    return row;
+}
+
+QVariantMap toTrackMap(const musea::Track& track) {
+    const auto row = toRow(0, track);
+    return {{"provider", row.provider}, {"sourceId", row.sourceId}, {"key", row.key}, {"bvid", row.bvid},
+            {"cid", row.cid}, {"title", row.title}, {"artist", row.artist}, {"cover", row.cover},
+            {"album", qstr(track.album)}, {"durationMs", QVariant::fromValue<quint64>(track.duration_ms)}};
+}
+
 QList<Row> toRows(const rust::Vec<musea::QueueItem>& items) {
     QList<Row> rows;
     rows.reserve(static_cast<qsizetype>(items.size()));
-    for (const auto& item : items) {
-        rows.append(Row{item.entry_id, qstr(item.track.bvid), item.track.cid,
-                        qstr(item.track.title), qstr(item.track.artist), qstr(item.track.cover)});
-    }
+    for (const auto& item : items) rows.append(toRow(item.entry_id, item.track));
     return rows;
 }
 
@@ -153,6 +186,9 @@ PlayInfo toPlayInfo(const musea::Playback& p) {
     info.state = qstr(p.state);
     info.session = p.session;
     info.entryId = p.entry_id;
+    info.provider = qstr(p.provider);
+    info.sourceId = qstr(p.source_id);
+    if (!info.provider.isEmpty()) info.key = info.provider + u':' + info.sourceId;
     info.bvid = qstr(p.bvid);
     info.cid = p.cid;
     info.title = qstr(p.title);
@@ -181,11 +217,29 @@ QueueResult toQueueResult(const musea::QueueSnapshot& s) {
     return r;
 }
 
+/// 搜索/推荐结果。`id` 是平台内资源 ID；B 站视频的 `bvid` 与之相同，供选集、入队等 B 站专属操作使用。
+/// `key` 是可收藏的资源键，所有来源按它判断身份。
 QVariantList toVideoRows(const rust::Vec<musea::SearchItem>& items) {
     QVariantList rows;
     for (const auto& row : items) {
-        rows.append(QVariantMap{{"bvid", qstr(row.bvid)}, {"title", qstr(row.title)},
-            {"author", qstr(row.author)}, {"cover", qstr(row.cover)}, {"duration", qstr(row.duration)}});
+        const auto provider = qstr(row.provider);
+        const auto id = qstr(row.id);
+        rows.append(QVariantMap{{"id", id}, {"provider", provider}, {"kind", row.kind}, {"key", qstr(row.key)},
+            {"bvid", provider == QStringLiteral("bilibili") ? id : QString()},
+            {"title", qstr(row.title)}, {"author", qstr(row.author)}, {"cover", qstr(row.cover)},
+            {"duration", qstr(row.duration)}});
+    }
+    return rows;
+}
+
+QVariantList toProviderRows(const rust::Vec<musea::ProviderStatus>& items) {
+    QVariantList rows;
+    for (const auto& row : items) {
+        QVariantList capabilities;
+        for (const auto capability : row.capabilities) capabilities.append(capability);
+        rows.append(QVariantMap{{"id", qstr(row.id)}, {"name", qstr(row.name)}, {"description", qstr(row.description)},
+            {"enabled", row.enabled}, {"signedIn", row.signed_in}, {"active", row.active}, {"account", row.account},
+            {"notice", qstr(row.notice)}, {"capabilities", capabilities}});
     }
     return rows;
 }
@@ -204,22 +258,22 @@ public:
     explicit SearchWorker(std::shared_ptr<rust::Box<musea::DiscoverySession>> session) : discoverySession_(std::move(session)) {}
 
 public slots:
-    void search(const QString& keyword, quint32 page) {
+    void search(quint64 request, const QString& keyword, quint32 page, const QString& scope) {
         const auto bytes = keyword.toUtf8();
         try {
-            const auto result = api().search_videos(rust::Str(bytes.constData(), bytes.size()), page);
-            emit searchReady(toVideoRows(result.items), page, result.has_more, {});
+            const auto result = api().search_provider(rust::Str(bytes.constData(), bytes.size()), page, rust::Str(scope.toStdString()));
+            emit searchReady(request, toVideoRows(result.items), page, result.has_more, {});
         } catch (const rust::Error& e) {
-            emit searchReady({}, page, false, qstr(e.what()));
+            emit searchReady(request, {}, page, false, qstr(e.what()));
         }
     }
 
-    void discoverArtists(const QString& seed) {
+    void discoverArtists(quint64 generation, const QString& seed) {
         const auto bytes = seed.toUtf8();
         try {
-            emit artistsReady(toArtistRows(api().discover_artists(rust::Str(bytes.constData(), bytes.size()))), {});
+            emit artistsReady(generation, toArtistRows(api().discover_artists(rust::Str(bytes.constData(), bytes.size()))), {});
         } catch (const rust::Error& e) {
-            emit artistsReady({}, qstr(e.what()));
+            emit artistsReady(generation, {}, qstr(e.what()));
         }
     }
     void discover(quint64 request, const QString& seed) {
@@ -231,14 +285,16 @@ public slots:
         }
     }
 
-    void subtitles(quint64 request, const QString& bvid, quint64 cid) {
+    void subtitles(quint64 request, const QString& key, const QString& bvid, quint64 cid) {
         try {
-            const auto id = bvid.toUtf8();
-            const auto result = api().subtitles(rust::Str(id.constData(), id.size()), cid);
+            const auto result = bvid.isEmpty()
+                ? api().music_lyrics(rust::Str(key.toStdString()))
+                : api().subtitles(rust::Str(bvid.toStdString()), cid);
             QVariantList rows;
             for (const auto& line : result.lines) {
                 rows.append(QVariantMap{{"ms", QVariant::fromValue<quint64>(line.ms)},
-                    {"endMs", QVariant::fromValue<quint64>(line.end_ms)}, {"text", qstr(line.text)}});
+                    {"endMs", QVariant::fromValue<quint64>(line.end_ms)}, {"text", qstr(line.text)},
+                    {"translation", qstr(line.translation)}});
             }
             emit subtitlesReady(request, rows, qstr(result.status), qstr(result.language), result.needs_login);
         } catch (const rust::Error& e) {
@@ -251,6 +307,55 @@ public slots:
             const auto bytes = bvid.toUtf8();
             emit previewResolved(request, qstr(api().preview_source(rust::Str(bytes.constData(), bytes.size()), cid)), {});
         } catch (const rust::Error& e) { emit previewResolved(request, {}, qstr(e.what())); }
+    }
+
+    void musicLogin(const QString& id, quint64 attempt) {
+        try {
+            emit loginQrReady(attempt, qstr(api().music_login(rust::Str(id.toStdString()), attempt)), {});
+        } catch (const rust::Error& e) { emit loginQrReady(attempt, {}, qstr(e.what())); }
+    }
+    void musicPoll(quint64 attempt) {
+        try { emit loginPollReady(attempt, qstr(api().music_poll(attempt)), {}); }
+        catch (const rust::Error& e) { emit loginPollReady(attempt, {}, qstr(e.what())); }
+    }
+    void publishMusicProfile(const QString& id) {
+        for (const auto& row : api().accounts(rust::Str(""))) {
+            if (qstr(row.provider) == id) emit musicProfile(id, qstr(row.name), qstr(row.avatar));
+        }
+    }
+    void restoreMusic(const QString& id) {
+        try {
+            if (!scannedCacheIds_.contains(id)) publishCacheTags();
+            if (!api().music_restore(rust::Str(id.toStdString()))) return;
+            publishMusicProfile(id);
+            emit musicAccountChanged(0, id, {});
+        } catch (const rust::Error& e) {
+            publishCacheTags();
+            emit musicAccountChanged(0, id, qstr(e.what()));
+        }
+    }
+    void musicCommit(quint64 attempt) {
+        try {
+            const auto id = qstr(api().music_commit(attempt));
+            publishCacheTags();
+            publishMusicProfile(id);
+            emit musicAccountChanged(attempt, id, {});
+        }
+        catch (const rust::Error& e) { emit musicAccountChanged(attempt, {}, qstr(e.what())); }
+    }
+    void musicLogout(const QString& id) {
+        try {
+            api().music_logout(rust::Str(id.toStdString()));
+            publishCacheTags();
+            emit musicProfile(id, {}, {});
+            emit musicAccountChanged(0, id, {});
+        } catch (const rust::Error& e) { emit musicAccountChanged(0, id, qstr(e.what())); }
+    }
+    void browse(quint64 request, const QString& id, const QString& kind, const QString& key) {
+        try {
+            const auto rows = api().music_browse(rust::Str(id.toStdString()), rust::Str(kind.toStdString()), rust::Str(key.toStdString()));
+            emit catalogReady(request, id, kind, toVideoRows(rows), {});
+        } catch (const rust::Error& e) { emit catalogReady(request, id, kind, {}, qstr(e.what())); }
     }
 
     void generateLogin(quint64 attempt) {
@@ -283,12 +388,14 @@ public slots:
     void commitLogin(quint64 attempt) {
         try {
             const auto result = api().commit_login(attempt);
+            publishCacheTags();
             emit accountReady(attempt, qstr(result.name), {}, qstr(result.notice), qstr(result.face));
         } catch (const rust::Error& e) { emit accountReady(attempt, {}, qstr(e.what()), {}, {}); }
     }
 
     void restoreLogin() {
         try {
+            publishCacheTags();
             const auto name = api().restore_login();
             emit accountReady(0, qstr(name), {}, {}, qstr(api().account_face()));
         }
@@ -300,6 +407,7 @@ public slots:
     void signOut() {
         try {
             if (search_) (*search_)->sign_out();
+            publishCacheTags();
             emit accountReady(0, {}, {}, {}, {});
         } catch (const rust::Error& e) { emit accountReady(0, {}, qstr(e.what()), {}, {}); }
     }
@@ -324,15 +432,29 @@ public slots:
 signals:
     void previewResolved(quint64 request, QString source, QString error);
     void subtitlesReady(quint64 request, QVariantList rows, QString status, QString language, bool needsLogin);
+    void catalogReady(quint64 request, QString id, QString kind, QVariantList rows, QString error);
+    void cacheTagsReady(QVariantMap tags);
+    void musicProfile(QString id, QString name, QString avatar);
+    void musicAccountChanged(quint64 attempt, QString id, QString error);
     void loginQrReady(quint64 attempt, QString image, QString error);
     void loginPollReady(quint64 attempt, QString status, QString error);
     void accountReady(quint64 attempt, QString name, QString error, QString notice, QString face);
     void commentsReady(quint64 request, QVariantList rows, quint64 total, quint32 next, QString error);
     void discoveryReady(quint64 request, QString seed, QVariantList rows, QString error);
-    void artistsReady(QVariantList rows, QString error);
-    void searchReady(QVariantList rows, quint32 page, bool hasMore, QString error);
+    void artistsReady(quint64 generation, QVariantList rows, QString error);
+    void searchReady(quint64 request, QVariantList rows, quint32 page, bool hasMore, QString error);
 
 private:
+    QStringList scannedCacheIds_;
+    void publishCacheTags() {
+        QVariantMap tags;
+        for (const char* id : {"bilibili", "qqmusic", "netease"}) {
+            const auto tag = qstr(api().cache_tag(rust::Str(id)));
+            if (!tag.isEmpty()) tags.insert(QString::fromLatin1(id), tag);
+        }
+        scannedCacheIds_ = tags.keys();
+        emit cacheTagsReady(tags);
+    }
     musea::VideoSearch& api() {
         if (!search_) {
             search_.emplace(musea::new_video_search());
@@ -394,6 +516,7 @@ public slots:
                 rows.append(QVariantMap{{"cid", QString::number(part.cid)}, {"name", qstr(part.name)},
                                         {"duration", part.duration_secs}});
             }
+            refreshFavorites();
             emit partsReady(request, {{"title", qstr(details.title)}, {"artist", qstr(details.artist)},
                                       {"cover", qstr(details.cover)}}, rows, {});
         } catch (const rust::Error& e) {
@@ -464,40 +587,88 @@ public slots:
         try { (*library_)->delete_playlist(id); emit saved(QString()); }
         catch (const rust::Error& e) { emit saved(qstr(e.what())); }
     }
-    void setFavorite(const QString& bvid, quint64 cid, const QString& title, const QString& artist, const QString& cover, bool favorite) {
-        const auto key = bvid + u':' + QString::number(cid);
+    void refreshProviders() {
+        if (!library_) return;
+        try {
+            (*library_)->sync_sources();
+            emit providersReady(toProviderRows((*library_)->providers()), qstr((*library_)->preferred_name_provider()),
+                                qstr((*library_)->curated_mode()), qstr((*library_)->database_backup()), {});
+        } catch (const rust::Error& e) { emit providersReady({}, {}, {}, {}, qstr(e.what())); }
+    }
+
+    void configure(const QString& key, const QString& value) {
+        if (!library_) return;
+        try {
+            const auto bytes = value.toUtf8();
+            const rust::Str input(bytes.constData(), bytes.size());
+            if (key == "curated") (*library_)->set_curated_mode(input);
+            else if (key == "nickname") (*library_)->set_preferred_name_provider(input);
+            else {
+                const auto id = key.toUtf8();
+                (*library_)->set_provider_enabled(rust::Str(id.constData(), id.size()), value == "on");
+            }
+        } catch (const rust::Error& e) { emit providersReady({}, {}, {}, {}, qstr(e.what())); return; }
+        refreshProviders();
+    }
+
+    void refreshRecent() {
+        if (!library_) return;
+        try {
+            QVariantList rows;
+            for (const auto& track : (*library_)->recent()) rows.append(toTrackMap(track));
+            emit recentReady(rows);
+        } catch (const rust::Error& e) { emit playbackReady({}, qstr(e.what())); }
+    }
+
+    void playLibraryTrack(const QString& key, bool recent) {
+        const auto bytes = key.toUtf8();
+        callFavoritePlayback([this, bytes, recent] {
+            const rust::Str id(bytes.constData(), bytes.size());
+            return recent ? (*library_)->play_recent(id) : (*library_)->play_favorite(id);
+        });
+    }
+
+    void setFavorite(const QString& provider, const QString& sourceId, const QString& title, const QString& artist, const QString& cover, bool favorite) {
+        const auto key = provider == "bilibili" ? sourceId : provider + u':' + sourceId;
         if (!library_) {
             emit favoriteToggled(key, QStringLiteral("播放器尚未初始化"));
             return;
         }
         try {
             if (favorite) {
-                (*library_)->add_favorite(musea::Track{bvid.toStdString(), cid, title.toStdString(),
-                                                       artist.toStdString(), cover.toStdString()});
+                (*library_)->add_favorite(musea::Track{provider.toStdString(), sourceId.toStdString(), title.toStdString(),
+                                                       artist.toStdString(), cover.toStdString(), {}, 0});
             } else {
-                const QByteArray bytes = bvid.toUtf8();
-                (*library_)->remove_favorite(rust::Str(bytes.constData(), bytes.size()), cid);
+                const auto bytes = (provider + u':' + sourceId).toUtf8();
+                (*library_)->remove_favorite(rust::Str(bytes.constData(), bytes.size()));
             }
             refreshFavorites();
             emit favoriteToggled(key, {});
         } catch (const rust::Error& e) { emit favoriteToggled(key, qstr(e.what())); }
     }
 
-    void playFavorite(const QString& bvid, quint64 cid) {
-        const auto bytes = bvid.toUtf8();
-        callFavoritePlayback([this, bytes, cid] {
-            return (*library_)->play_favorite(rust::Str(bytes.constData(), bytes.size()), cid);
+
+    void playSongs(const QVariantList& rows) {
+        callFavoritePlayback([&] {
+            std::vector<musea::Track> tracks;
+            tracks.reserve(rows.size());
+            for (const auto& value : rows) {
+                const auto row = value.toMap();
+                tracks.push_back(musea::Track{
+                    row["provider"].toString().toStdString(), row["id"].toString().toStdString(),
+                    row["title"].toString().toStdString(), row["author"].toString().toStdString(),
+                    row.value("originalCover", row["cover"]).toString().toStdString(), {}, 0});
+            }
+            return (*library_)->play_songs({tracks.data(), tracks.size()});
         });
     }
-
     void playAllFavorites() { callFavoritePlayback([this] { return (*library_)->play_all_favorites(); }); }
     void refreshFavorites() {
         if (!library_) return;
         QVariantList rows;
         try {
             for (const auto& track : (*library_)->favorites()) {
-                rows.append(QVariantMap{{"bvid", qstr(track.bvid)}, {"cid", QString::number(track.cid)},
-                                        {"title", qstr(track.title)}, {"artist", qstr(track.artist)}, {"cover", qstr(track.cover)}});
+                rows.append(toTrackMap(track));
             }
             emit favoritesReady(rows, QString());
         } catch (const rust::Error& e) { emit favoritesReady(rows, qstr(e.what())); }
@@ -526,6 +697,8 @@ public slots:
 
 signals:
     void partsReady(quint64 request, QVariantMap video, QVariantList rows, QString error);
+    void providersReady(QVariantList rows, QString nicknameProvider, QString curated, QString backup, QString error);
+    void recentReady(QVariantList rows);
     void initialized(QString error, float volume, int playOrder);
     void playOrderReady(int order, bool hasNext, bool hasPrevious, QString error);
     void queueReady(QueueResult result, bool finishAction = true);
@@ -582,7 +755,7 @@ private:
 class QueueModel final : public QAbstractListModel {
     Q_OBJECT
 public:
-    enum Role { EntryId = Qt::UserRole + 1, Bvid, Cid, Title, Artist, Cover };
+    enum Role { EntryId = Qt::UserRole + 1, Bvid, Cid, Title, Artist, Cover, Provider, Key };
     Q_ENUM(Role)
 
     int rowCount(const QModelIndex& parent = {}) const override {
@@ -594,7 +767,9 @@ public:
         switch (role) {
             case EntryId: return row.entryId;
             case Bvid: return row.bvid;
-            case Cid: return QString::number(row.cid);
+            case Cid: return row.cid;
+            case Provider: return row.provider;
+            case Key: return row.key;
             case Title: return row.title;
             case Artist: return row.artist;
             case Cover: return row.cover;
@@ -603,7 +778,7 @@ public:
     }
     QHash<int, QByteArray> roleNames() const override {
         return {{EntryId, "entryId"}, {Bvid, "bvid"}, {Cid, "cid"},
-                {Title, "title"}, {Artist, "artist"}, {Cover, "cover"}};
+                {Title, "title"}, {Artist, "artist"}, {Cover, "cover"}, {Provider, "provider"}, {Key, "trackKey"}};
     }
     void reset(QList<Row> rows) {
         beginResetModel();
@@ -621,7 +796,7 @@ public:
     }
     quint64 entryIdForPart(const QString& bvid, quint64 cid) const {
         for (const auto& row : rows_) {
-            if (row.bvid == bvid && row.cid == cid) return row.entryId;
+            if (row.bvid == bvid && row.cid == QString::number(cid)) return row.entryId;
         }
         return 0;
     }
@@ -675,8 +850,20 @@ class Controller final : public QObject {
     Q_PROPERTY(QString subtitleLanguage MEMBER subtitleLanguage_ NOTIFY lyricsChanged)
     Q_PROPERTY(bool subtitlesBusy MEMBER subtitlesBusy_ NOTIFY lyricsChanged)
     Q_PROPERTY(bool subtitleNeedsLogin MEMBER subtitleNeedsLogin_ NOTIFY lyricsChanged)
+    Q_PROPERTY(QVariantList providers READ providerRows NOTIFY sourcesChanged)
+    Q_PROPERTY(QVariantList activeAccounts READ activeAccounts NOTIFY sourcesChanged)
+    Q_PROPERTY(QString displayName READ displayName NOTIFY sourcesChanged)
+    Q_PROPERTY(QVariantList recentRows MEMBER recentRows_ NOTIFY recentChanged)
+    Q_PROPERTY(QString preferredNameProvider MEMBER preferredNameProvider_ NOTIFY sourcesChanged)
+    Q_PROPERTY(QString curatedMode MEMBER curatedMode_ NOTIFY sourcesChanged)
+    Q_PROPERTY(QString databaseBackup MEMBER backup_ NOTIFY sourcesChanged)
+    Q_PROPERTY(bool biliActive MEMBER biliActive_ NOTIFY sourcesChanged)
+    Q_PROPERTY(QString currentKey MEMBER currentKey_ NOTIFY displayChanged)
     Q_PROPERTY(QString accountName MEMBER accountName_ NOTIFY accountChanged)
     Q_PROPERTY(QString accountAvatar MEMBER accountAvatar_ NOTIFY accountChanged)
+    Q_PROPERTY(QVariantMap cachedHome MEMBER cachedHome_ NOTIFY sourcesChanged)
+    Q_PROPERTY(QVariantList musicSources READ musicSources NOTIFY sourcesChanged)
+    Q_PROPERTY(QString loginProvider MEMBER loginProvider_ NOTIFY loginChanged)
     Q_PROPERTY(QString loginState MEMBER loginState_ NOTIFY loginChanged)
     Q_PROPERTY(QString loginQr MEMBER loginQr_ NOTIFY loginChanged)
     Q_PROPERTY(QString loginError MEMBER loginError_ NOTIFY loginChanged)
@@ -726,6 +913,7 @@ class Controller final : public QObject {
 public:
     Controller(RustWorker* worker, SearchWorker* search, SearchWorker* artistWorker, const QString& cacheDir, const QString& configDir)
         : history_(QDir(configDir).filePath("home.ini"), QSettings::IniFormat), cache_(cacheDir), listeningLetters_(cache_), worker_(worker) {
+        connect(this, &Controller::accountChanged, this, &Controller::sourcesChanged);
         output_.setVolume(0.7f);
         progressClock_.start();
         loadingHintTimer_.setSingleShot(true);
@@ -733,38 +921,87 @@ public:
         recoveryTimer_.setSingleShot(true);
         recoveryTimer_.setTimerType(Qt::PreciseTimer);
         resetPlayer(0);
-        const auto picks = cache_.loadSection(QStringLiteral("music-picks"));
-        if (!picks.rows.isEmpty()) {
-            discoveryRows_ = picks.rows;
-            hasRefreshedPicks_ = picks.live;
-        } else {
-            const auto starter = discoveryRows_;
-            QTimer::singleShot(0, this, [this, starter] {
-                if (hasRefreshedPicks_) return;
-                cache_.saveSection(QStringLiteral("music-picks"), {starter, {}, {}, false});
-                cache_.prepareSection(starter, [this](const QVariantList& local) {
-                    if (hasRefreshedPicks_ || local.isEmpty()) return;
-                    discoveryRows_ = local;
-                    emit discoveryChanged();
-                    trimStartupCache();
+        connect(this, &Controller::askProviders, worker, &RustWorker::refreshProviders, Qt::QueuedConnection);
+        connect(this, &Controller::askConfigure, worker, &RustWorker::configure, Qt::QueuedConnection);
+        connect(this, &Controller::askRecent, worker, &RustWorker::refreshRecent, Qt::QueuedConnection);
+        connect(worker, &RustWorker::recentReady, this, [this](const QVariantList& rows) {
+            recentRows_ = rows;
+            emit recentChanged();
+        });
+        connect(worker, &RustWorker::providersReady, this, [this](const QVariantList& rows, const QString& preferred,
+                const QString& curated, const QString& backup, const QString& error) {
+            if (!error.isEmpty()) { setMessage(error); return; }
+            const auto before = activeAccounts();
+            const bool wasActive = biliActive_;
+            const bool wasDisabled = std::any_of(providers_.cbegin(), providers_.cend(), [](const QVariant& value) {
+                const auto prev = value.toMap();
+                return prev["id"] == "bilibili" && !prev["enabled"].toBool();
+            });
+            for (const auto& value : rows) {
+                const auto row = value.toMap();
+                const QString id = row["id"].toString();
+                if (id == "bilibili" || !row["enabled"].toBool() || row["signedIn"].toBool()) continue;
+                const bool enabledBefore = std::any_of(providers_.cbegin(), providers_.cend(), [&](const QVariant& item) {
+                    const auto prev = item.toMap();
+                    return prev["id"] == id && prev["enabled"].toBool();
                 });
-            });
-        }
-        const auto related = cache_.loadSection(QStringLiteral("related"));
-        relatedRows_ = related.rows;
-        cachedRelatedSeed_ = related.seed;
-        if (!relatedRows_.isEmpty()) relatedTitle_ = related.title;
-
-        // 找艺人初始数据：内置精选池兜底；最近一次成功的在线合并结果优先（跨启动缓存）
-        artistRows_ = toArtistRows(musea::starter_artists());
-        const auto cachedArtists = cache_.loadSection(QStringLiteral("artists"));
-        if (!cachedArtists.rows.isEmpty()) {
-            artistRows_ = cachedArtists.rows;
-            std::stable_partition(artistRows_.begin(), artistRows_.end(), [](const QVariant& row) {
-                return row.toMap().value(QStringLiteral("tag")) != QStringLiteral("热门 · UP 主");
-            });
-        }
-
+                if (!enabledBefore) emit askRestoreMusic(id);
+            }
+            providers_ = rows;
+            preferredNameProvider_ = preferred;
+            curatedMode_ = curated;
+            backup_ = backup;
+            biliActive_ = false;
+            for (const auto& value : rows) {
+                const auto row = value.toMap();
+                if (wasDisabled && row["id"] == "bilibili" && row["enabled"].toBool() && !row["signedIn"].toBool())
+                    emit askRestoreLogin();
+                if (!row["enabled"].toBool() || !row["signedIn"].toBool() || !row["notice"].toString().isEmpty()) continue;
+                if (row["id"] == "bilibili") biliActive_ = true;
+            }
+            // 登录本身不代表插件已开放评论。没有评论能力时只显示本地编辑来信。
+            listeningLetters_.setEnabled(false);
+            const bool sourcesChangedNow = before != activeAccounts();
+            if (sourcesChangedNow) {
+#ifndef NDEBUG
+                qDebug() << "[providers] active count" << activeAccounts().size();
+#endif
+                ++searchRequest_;
+                searchRows_.clear();
+                searchError_.clear();
+                searchPage_ = 0;
+                searchBusy_ = searchHasMore_ = false;
+                emit searchChanged();
+            }
+            if (wasActive != biliActive_) {
+                ++sourceGeneration_;
+                ++relatedRequest_;
+                ++discoveryRequest_;
+                discoveryBusy_ = relatedBusy_ = artistRefreshed_ = false;
+                relatedSeed_.clear();
+                relatedRows_.clear();
+                discoveryRows_.clear();
+                artistRows_.clear();
+                if (biliActive_) {
+                    const auto cached = cache_.loadSection(QStringLiteral("music-picks"));
+                    discoveryRows_ = cached.rows;
+                    refreshDiscovery();
+                } else {
+                    videoPreview_.setSource({});
+                    emit askClearPreview();
+                }
+                emit searchChanged();
+                emit discoveryChanged();
+                emit artistsChanged();
+            }
+            emit sourcesChanged();
+            if (sourcesChangedNow) {
+                emit askRefreshQueue();
+                emit askRefreshPlayback();
+                emit askRefreshFavorites();
+                emit askRecent();
+            }
+        });
         connect(worker, &RustWorker::initialized, this, [this](const QString& error, float volume, int playOrder) {
             setBusy(false);
             if (!error.isEmpty()) {
@@ -779,6 +1016,8 @@ public:
             playOrder_ = playOrder;
             canSetPlayOrder_ = true;
             emit playOrderChanged();
+            emit askProviders();
+            emit askRestoreLogin();
             emit askRefreshPlayback();
             emit askRefreshQueue();
             emit askRefreshPlaylists();
@@ -805,13 +1044,54 @@ public:
         });
         connect(search, &SearchWorker::subtitlesReady, this, [this](quint64 request, const QVariantList& rows, const QString& status,
                                                                   const QString& language, bool needsLogin) {
-            if (request != lyricRequest_ || !subtitlesEnabled_) return;
+            if (request != lyricRequest_) return;
             lyricRows_ = rows;
             lyricStatus_ = status;
             subtitleLanguage_ = language;
             subtitlesBusy_ = false;
             subtitleNeedsLogin_ = needsLogin;
             emit lyricsChanged();
+        });
+        connect(this, &Controller::askRestoreMusic, search, &SearchWorker::restoreMusic, Qt::QueuedConnection);
+        connect(this, &Controller::askMusicLogin, search, &SearchWorker::musicLogin, Qt::QueuedConnection);
+        connect(this, &Controller::askMusicPoll, search, &SearchWorker::musicPoll, Qt::QueuedConnection);
+        connect(this, &Controller::askMusicCommit, search, &SearchWorker::musicCommit, Qt::QueuedConnection);
+        connect(this, &Controller::askMusicLogout, search, &SearchWorker::musicLogout, Qt::QueuedConnection);
+        connect(this, &Controller::askCatalog, search, &SearchWorker::browse, Qt::QueuedConnection);
+        connect(search, &SearchWorker::catalogReady, this, &Controller::catalogReady);
+        connect(search, &SearchWorker::cacheTagsReady, this, [this](const QVariantMap& tags) {
+            if (tags == cacheTags_) return;
+            for (auto it = cacheTags_.cbegin(); it != cacheTags_.cend(); ++it) {
+                if (tags.value(it.key()) != it.value()) clearHome(it.key());
+            }
+            cacheTags_ = tags;
+            cachedHome_.clear();
+            for (auto it = tags.cbegin(); it != tags.cend(); ++it) {
+                if (it.key() == "bilibili") continue;
+                for (const auto& kind : {"daily", "recommend", "artists"}) {
+                    const auto section = cache_.loadSection("home-" + it.key() + "-" + kind);
+                    if (!section.rows.isEmpty() && section.seed == it.value().toString())
+                        cachedHome_.insert(QString::fromLatin1(kind) + ':' + it.key(), section.rows);
+                }
+            }
+#ifndef NDEBUG
+            qDebug() << "[startup-cache] restored sections" << cachedHome_.size();
+#endif
+            emit sourcesChanged();
+        });
+        connect(search, &SearchWorker::musicProfile, this, [this](const QString& id, const QString& name, const QString& avatar) {
+            if (name.isEmpty()) profiles_.remove(id);
+            else profiles_.insert(id, {{"nickname", name}, {"avatar", avatar}});
+        });
+        connect(search, &SearchWorker::musicAccountChanged, this, [this](quint64 attempt, const QString&, const QString& error) {
+            if (attempt && attempt != loginAttempt_) return;
+            if (attempt) {
+                loginQr_.clear();
+                loginError_ = error;
+                loginState_ = error.isEmpty() ? "done" : "error";
+                emit loginChanged();
+            } else if (!error.isEmpty()) setMessage(error);
+            emit askProviders();
         });
         connect(this, &Controller::askGenerateLogin, search, &SearchWorker::generateLogin, Qt::QueuedConnection);
         connect(this, &Controller::askPollLogin, search, &SearchWorker::pollLogin, Qt::QueuedConnection);
@@ -832,7 +1112,8 @@ public:
             loginError_ = error;
             if (status == QStringLiteral("confirmed")) {
                 loginState_ = QStringLiteral("committing");
-                emit askCommitLogin(attempt);
+                if (loginProvider_ == "bilibili") emit askCommitLogin(attempt);
+                else emit askMusicCommit(attempt);
             } else {
                 loginState_ = error.isEmpty() ? status : QStringLiteral("error");
                 if (loginState_ == QStringLiteral("error") || loginState_ == QStringLiteral("expired")) loginQr_.clear();
@@ -846,6 +1127,12 @@ public:
             loginError_ = error;
             loginState_ = error.isEmpty() ? QStringLiteral("idle") : QStringLiteral("error");
             if (error.isEmpty()) {
+                if (name.isEmpty() && !accountName_.isEmpty()) {
+                    for (const auto& section : {"music-picks", "artists", "related"})
+                        cache_.removeSection(QString::fromLatin1(section));
+                    for (const auto& field : {"lastPlayed", "lastTitle", "lastFavorite", "recent", "heroes"})
+                        history_.remove(QString::fromLatin1(field));
+                }
                 accountName_ = name;
                 QUrl avatar(face);
                 if (avatar.scheme() == QStringLiteral("http")) avatar.setScheme(QStringLiteral("https"));
@@ -859,21 +1146,20 @@ public:
                         emit accountChanged();
                     });
                 }
-                refreshSubtitles();
-                if (previewWanted_) refreshVideoPreview();
+                emit askProviders();
                 emit accountChanged();
                 if (!notice.isEmpty()) setMessage(notice);
             } else if (restoring) {
-                refreshSubtitles();
+                emit askProviders();
             }
             emit loginChanged();
         });
         connect(this, &Controller::askComments, search, &SearchWorker::comments, Qt::QueuedConnection);
         connect(search, &SearchWorker::commentsReady, this, &Controller::commentsAvailable);
-        emit askRestoreLogin();
         connect(this, &Controller::askDiscovery, artistWorker, &SearchWorker::discover, Qt::QueuedConnection);
         connect(artistWorker, &SearchWorker::discoveryReady, this, &Controller::applyDiscovery);
-        connect(search, &SearchWorker::searchReady, this, [this](const QVariantList& rows, quint32 page, bool hasMore, const QString& error) {
+        connect(search, &SearchWorker::searchReady, this, [this](quint64 request, const QVariantList& rows, quint32 page, bool hasMore, const QString& error) {
+            if (request != searchRequest_ || activeAccounts().isEmpty()) return;
             searchBusy_ = false;
             searchError_ = error;
             if (error.isEmpty()) {
@@ -887,6 +1173,7 @@ public:
         connect(this, &Controller::askParts, worker, &RustWorker::parts, Qt::QueuedConnection);
         connect(worker, &RustWorker::partsReady, this, &Controller::partsAvailable);
         connect(this, &Controller::askEnqueueVideo, worker, &RustWorker::enqueueVideo, Qt::QueuedConnection);
+        connect(this, &Controller::askPlaySongs, worker, &RustWorker::playSongs, Qt::QueuedConnection);
         connect(this, &Controller::askPlayResult, worker, &RustWorker::playResult, Qt::QueuedConnection);
         connect(worker, &RustWorker::queueReady, this, &Controller::applyQueue);
         connect(worker, &RustWorker::playlistsReady, this, [this](const QList<PlaylistRow>& rows, const QString& error) {
@@ -931,15 +1218,14 @@ public:
         connect(this, &Controller::askDeletePlaylist, worker, &RustWorker::deletePlaylist, Qt::QueuedConnection);
         connect(this, &Controller::askSetFavorite, worker, &RustWorker::setFavorite, Qt::QueuedConnection);
         connect(this, &Controller::askRefreshFavorites, worker, &RustWorker::refreshFavorites, Qt::QueuedConnection);
-        connect(this, &Controller::askPlayFavorite, worker, &RustWorker::playFavorite, Qt::QueuedConnection);
+        connect(this, &Controller::askPlayFavorite, worker, &RustWorker::playLibraryTrack, Qt::QueuedConnection);
         connect(this, &Controller::askPlayAllFavorites, worker, &RustWorker::playAllFavorites, Qt::QueuedConnection);
         connect(this, &Controller::askDiscoverArtists, artistWorker, &SearchWorker::discoverArtists, Qt::QueuedConnection);
-        connect(artistWorker, &SearchWorker::artistsReady, this, [this](const QVariantList& rows, const QString& error) {
-            if (!error.isEmpty() || rows.isEmpty()) return;
+        connect(artistWorker, &SearchWorker::artistsReady, this, [this](quint64 generation, const QVariantList& rows, const QString& error) {
+            if (generation != sourceGeneration_ || !biliActive_ || !error.isEmpty() || rows.isEmpty()) return;
             QVariantList merged;
             for (const auto& tag : {QStringLiteral("猜你喜欢 · UP 主"), QStringLiteral("热门 · UP 主")}) {
-                if (tag == QStringLiteral("热门 · UP 主"))
-                    merged += toArtistRows(musea::starter_artists());
+
                 const auto hasSource = std::any_of(rows.cbegin(), rows.cend(), [&tag](const QVariant& row) {
                     return row.toMap().value(QStringLiteral("tag")) == tag;
                 });
@@ -967,7 +1253,7 @@ public:
             favoriteIds_.clear();
             for (const auto& row : rows) {
                 const auto track = row.toMap();
-                favoriteIds_.append(track.value(QStringLiteral("bvid")).toString() + u':' + track.value(QStringLiteral("cid")).toString());
+                favoriteIds_.append(track["provider"] == "bilibili" ? track["sourceId"] : track["key"]);
             }
             emit favoritesChanged();
             if (currentBvid_.isEmpty() && !rows.isEmpty()) {
@@ -975,7 +1261,7 @@ public:
                 const auto seed = newest.value("bvid").toString();
                 if (seed != relatedSeed_) requestRelated(seed, newest.value("title").toString());
             }
-            if (!artistRefreshed_) {
+            if (biliActive_ && !artistRefreshed_) {
                 artistRefreshed_ = true;
                 QStringList seeds;
                 for (auto it = rows.crbegin(); it != rows.crend() && seeds.size() < 3; ++it) {
@@ -983,7 +1269,7 @@ public:
                     if (!bvid.isEmpty() && !seeds.contains(bvid)) seeds.append(bvid);
                 }
                 if (seeds.isEmpty() && !currentBvid_.isEmpty()) seeds.append(currentBvid_);
-                emit askDiscoverArtists(seeds.join(u'\n'));
+                emit askDiscoverArtists(sourceGeneration_, seeds.join(u'\n'));
             }
         });
         connect(this, &Controller::askSetProgress, worker, &RustWorker::setProgress, Qt::QueuedConnection);
@@ -1004,6 +1290,75 @@ public:
         });
     }
 
+    QVariantList providerRows() const {
+        QVariantList rows;
+        for (const auto& value : providers_) {
+            auto row = value.toMap();
+            const auto id = row.value("id").toString();
+            if (id == "bilibili" && row["signedIn"].toBool()) {
+                row["nickname"] = accountName_;
+                row["avatar"] = accountAvatar_;
+            } else if (row["signedIn"].toBool()) {
+                const auto profile = profiles_.value(id);
+                row["nickname"] = profile.value("nickname", row["name"]);
+                row["avatar"] = profile.value("avatar");
+            }
+            row["primary"] = id == preferredNameProvider_ && row["signedIn"].toBool() && row["enabled"].toBool();
+            rows.append(row);
+        }
+        if (std::none_of(rows.cbegin(), rows.cend(), [](const QVariant& v) { return v.toMap()["primary"].toBool(); })) {
+            for (auto& value : rows) {
+                auto row = value.toMap();
+                if (!row["signedIn"].toBool() || !row["enabled"].toBool()) continue;
+                row["primary"] = true;
+                value = row;
+                break;
+            }
+        }
+        return rows;
+    }
+    QVariantList activeAccounts() const {
+        QVariantList result;
+        for (const auto& value : providerRows()) {
+            const auto row = value.toMap();
+            if (row["active"].toBool())
+                result.append(row);
+        }
+        return result;
+    }
+    QVariantList musicSources() const {
+        QVariantList rows;
+        for (const auto& v : activeAccounts())
+            if (v.toMap()["id"] != "bilibili") rows.append(v);
+        return rows;
+    }
+
+    Q_INVOKABLE quint64 browseMusic(const QString& id, const QString& kind, const QString& key) {
+        const auto request = ++catalogRequest_;
+        if (kind == "artists" || kind == "live" || kind == "liveVideos" || kind == "videos") {
+            // 头像与现场搜索不阻塞扫码、榜单和用户主动搜索。
+            QtConcurrent::run([id, kind, key]() -> QPair<QVariantList, QString> {
+                try {
+                    auto api = musea::new_video_search();
+                    auto rows = api->music_browse(rust::Str(id.toStdString()), rust::Str(kind.toStdString()), rust::Str(key.toStdString()));
+                    return {toVideoRows(rows), {}};
+                } catch (const rust::Error& e) { return {{}, qstr(e.what())}; }
+            }).then(this, [this, request, id, kind](QPair<QVariantList, QString> result) {
+                emit catalogReady(request, id, kind, result.first, result.second);
+            });
+        } else emit askCatalog(request, id, kind, key);
+        return request;
+    }
+
+    QString displayName() const {
+        const auto rows = activeAccounts();
+        for (const auto& value : rows) {
+            const auto row = value.toMap();
+            if (row["primary"].toBool()) return row["nickname"].toString();
+        }
+        return rows.value(0).toMap().value("nickname").toString();
+    }
+
     QAbstractListModel* queueModel() { return &queueModel_; }
     QAbstractListModel* playlistModel() { return &playlistModel_; }
     QMediaPlayer* media() { return media_; }
@@ -1021,64 +1376,52 @@ public:
 
     QVariantList bundledPicks() const { return toVideoRows(musea::starter_picks()); }
 
-    Q_INVOKABLE QVariantMap homeBatch(const QVariantList& current) {
-        auto recent = history_.value("recent").toStringList();
-        auto heroes = history_.value("heroes").toStringList();
-        rust::Vec<musea::HomeCandidate> candidates;
-        QHash<QString, QVariant> byId;
-        QSet<QString> bundled;
-        const auto starters = bundledPicks();
-        for (const auto& value : starters) bundled.insert(value.toMap().value("bvid").toString());
-        const auto append = [&](const QVariantList& rows, bool personal) {
-            for (const auto& value : rows) {
-                const auto row = value.toMap();
-                const auto id = row.value("bvid").toString();
-                if (byId.contains(id)) continue;
-                byId.insert(id, value);
-                candidates.push_back(musea::HomeCandidate{
-                    rust::String(id.toStdString()), rust::String(row.value("title").toString().toStdString()),
-                    bundled.contains(id), personal});
-            }
-        };
-        if (!cachedRelatedSeed_.isEmpty() && (cachedRelatedSeed_ == currentBvid_
-            || cachedRelatedSeed_ == history_.value("lastPlayed").toString()
-            || cachedRelatedSeed_ == history_.value("lastFavorite").toString()))
-            append(relatedRows_, true);
-        append(discoveryRows_, false);
-        append(starters, false);
-        append(current, false);
-        const auto strings = [](const QStringList& ids) {
-            rust::Vec<rust::String> result;
-            for (const auto& id : ids) result.push_back(rust::String(id.toStdString()));
-            return result;
-        };
-        QStringList previous;
-        for (const auto& row : current) previous.append(row.toMap().value("bvid").toString());
-        QVariantList result;
-        const auto batch = musea::home_batch(std::move(candidates), strings(recent), strings(heroes), strings(previous));
-        const auto toList = [](const rust::Vec<rust::String>& ids) {
-            QStringList list;
-            for (const auto& id : ids) list.append(qstr(id));
-            return list;
-        };
-        recent = toList(batch.recent);
-        history_.setValue("recent", recent);
-        history_.setValue("heroes", toList(batch.heroes));
-        for (const auto& id : batch.ids) result.append(byId.value(qstr(id)));
-        return {{"rows", result}, {"recent", recent}};
+    Q_INVOKABLE void rememberHome(const QString& id, const QString& kind, const QVariantList& rows) {
+        if (rows.isEmpty()) return;
+        const bool live = id == "bilibili";
+        if (live ? (kind != "home" && kind != "live")
+                 : (kind != "daily" && kind != "recommend" && kind != "artists")) return;
+        const auto tag = live ? liveCacheTag() : cacheTags_.value(id).toString();
+        if (tag.isEmpty()) return;
+        const auto name = "home-" + id + "-" + kind;
+        const auto saved = rows.mid(0, 32);
+        if (!cache_.saveSection(name, {saved, tag})) return;
+        // 只预取首屏和下一次轮换需要的封面，不把整张榜单下载到缓存。
+        const auto covers = saved.mid(0, kind == "daily" ? 8 : 12);
+        cache_.prepareSection(covers, [this](const QVariantList&) { trimStartupCache(); });
+    }
+
+    Q_INVOKABLE QVariantList cachedLive(const QString& kind) const {
+        if (kind != "home" && kind != "live") return {};
+        const auto tag = liveCacheTag();
+        if (tag.isEmpty()) return {};
+        const auto section = cache_.loadSection("home-bilibili-" + kind);
+        return section.seed == tag ? section.rows : QVariantList{};
+    }
+
+    Q_INVOKABLE QString selectFeed(const QString& request) const {
+        return qstr(musea::select_feed(rust::Str(request.toStdString())));
+    }
+
+    Q_INVOKABLE QString liveHistory() const {
+        return history_.value("liveRounds", "{}").toString();
+    }
+    Q_INVOKABLE void saveLiveHistory(const QString& rounds) {
+        history_.setValue("liveRounds", rounds);
     }
 
     Q_INVOKABLE void refreshDiscovery() {
-        if (discoveryBusy_) return;
+        if (!biliActive_ || discoveryBusy_) return;
         discoveryBusy_ = true;
         discoveryError_.clear();
         emit discoveryChanged();
-        emit askDiscovery(0, {});
+        emit askDiscovery(++discoveryRequest_, {});
     }
 
-    Q_INVOKABLE void searchVideos(const QString& text) {
+    Q_INVOKABLE void searchVideos(const QString& text, const QString& scope = {}) {
         const auto keyword = text.trimmed();
-        if (searchBusy_ || keyword.isEmpty()) return;
+        if (activeAccounts().isEmpty() || keyword.isEmpty()) return;
+        searchScope_ = scope;
         searchKeyword_ = keyword;
         searchPage_ = 0;
         searchHasMore_ = false;
@@ -1102,35 +1445,42 @@ public:
     Q_INVOKABLE void setSubtitlesEnabled(bool enabled) {
         if (subtitlesEnabled_ == enabled) return;
         subtitlesEnabled_ = enabled;
-        refreshSubtitles();
+        if (!currentBvid_.isEmpty()) refreshSubtitles();
+        else emit lyricsChanged();
     }
 
-    void refreshSubtitles() {
+    Q_INVOKABLE void refreshSubtitles() {
         ++lyricRequest_;
         lyricRows_.clear();
         subtitleLanguage_.clear();
         subtitleNeedsLogin_ = false;
-        subtitlesBusy_ = subtitlesEnabled_ && !currentBvid_.isEmpty() && currentCid_ != 0;
-        lyricStatus_ = subtitlesBusy_ ? QStringLiteral("正在读取 B 站字幕…") : QString();
+        const bool song = !currentKey_.contains(":mv:") &&
+            (currentKey_.startsWith("qqmusic:") || currentKey_.startsWith("netease:"));
+        subtitlesBusy_ = song || (subtitlesEnabled_ && !currentBvid_.isEmpty() && currentCid_ != 0);
+        lyricStatus_ = song ? QStringLiteral("正在读取歌词…")
+                            : subtitlesBusy_ ? QStringLiteral("正在读取 B 站字幕…") : QString();
         emit lyricsChanged();
-        if (subtitlesBusy_ && loginState_ != QStringLiteral("restoring")) emit askSubtitles(lyricRequest_, currentBvid_, currentCid_);
+        if (subtitlesBusy_) emit askSubtitles(lyricRequest_, currentKey_, currentBvid_, currentCid_);
     }
 
-    Q_INVOKABLE void beginLogin() {
-        if (!accountName_.isEmpty() || loginState_ == QStringLiteral("restoring") || loginState_ == QStringLiteral("committing")) return;
+    Q_INVOKABLE void beginLogin(const QString& provider = QStringLiteral("bilibili")) {
+        if ((provider == "bilibili" && !accountName_.isEmpty()) || loginState_ == QStringLiteral("restoring") || loginState_ == QStringLiteral("committing")) return;
         ++loginAttempt_;
         loginPolling_ = false;
         loginQr_.clear();
         loginError_.clear();
         loginState_ = QStringLiteral("generating");
         emit loginChanged();
-        emit askGenerateLogin(loginAttempt_);
+        loginProvider_ = provider;
+        if (provider == "bilibili") emit askGenerateLogin(loginAttempt_);
+        else emit askMusicLogin(provider, loginAttempt_);
     }
 
     Q_INVOKABLE void pollLogin() {
         if (loginPolling_ || (loginState_ != QStringLiteral("waiting") && loginState_ != QStringLiteral("scanned"))) return;
         loginPolling_ = true;
-        emit askPollLogin(loginAttempt_);
+        if (loginProvider_ == "bilibili") emit askPollLogin(loginAttempt_);
+        else emit askMusicPoll(loginAttempt_);
     }
 
     Q_INVOKABLE void cancelLogin() {
@@ -1143,7 +1493,25 @@ public:
         emit loginChanged();
     }
 
-    Q_INVOKABLE void signOut() { emit askSignOut(); }
+    void checkpointSource() {
+        cancelPendingRecovery();
+        if (positionTrusted()) emit askSaveSeek(installedSession_, reportedPosition());
+    }
+    Q_INVOKABLE void signOut(const QString& provider = QStringLiteral("bilibili")) {
+        if (currentKey_.startsWith(provider + u':')) checkpointSource();
+        if (provider == "bilibili") emit askSignOut();
+        else emit askMusicLogout(provider);
+    }
+    Q_INVOKABLE void configureProvider(const QString& key, const QString& value) {
+        if (value == "off" && currentKey_.startsWith(key + u':')) checkpointSource();
+        emit askConfigure(key, value);
+    }
+    Q_INVOKABLE void playLibraryTrack(const QString& key, bool recent) {
+        if (busy_ || key.isEmpty()) return;
+        cancelPendingRecovery();
+        setBusy(true);
+        emit askPlayFavorite(key, recent);
+    }
 
     Q_INVOKABLE quint64 loadComments(quint32 page, const QString& root) {
         if (currentBvid_.isEmpty() || page == 0) return 0;
@@ -1182,6 +1550,14 @@ public:
         setBusy(true);
         setMessage({});
         emit askEnqueueVideo(bvid);
+    }
+
+    Q_INVOKABLE void playSongs(const QVariantList& rows) {
+        if (busy_) return;
+        cancelPendingRecovery();
+        setBusy(true);
+        setMessage({});
+        emit askPlaySongs(rows);
     }
 
     Q_INVOKABLE void playResult(const QString& bvid) {
@@ -1301,10 +1677,18 @@ public:
         const auto cid = favoriteCid(bvid, cidText).toULongLong(&valid);
         if (bvid.isEmpty() || !valid) return;
         const auto key = bvid + u':' + QString::number(cid);
+        toggleTrackFavorite("bilibili:" + key, title, artist, cover);
+    }
+
+    Q_INVOKABLE void toggleTrackFavorite(const QString& trackKey, const QString& title, const QString& artist, const QString& cover) {
+        const auto provider = trackKey.section(':', 0, 0);
+        const auto sourceId = trackKey.section(':', 1);
+        if (sourceId.isEmpty() || (provider != "bilibili" && provider != "qqmusic" && provider != "netease")) return;
+        const auto key = provider == "bilibili" ? sourceId : trackKey;
         if (pendingFavorites_.contains(key)) return;
         // Keep the last committed list visible until the worker acknowledges the write.
         pendingFavorites_.insert(key);
-        emit askSetFavorite(bvid, cid, title, artist, cover, !favoriteIds_.contains(key));
+        emit askSetFavorite(provider, sourceId, title, artist, cover, !favoriteIds_.contains(key));
     }
 
     Q_INVOKABLE void playFavorite(const QString& bvid, const QString& cidText) {
@@ -1314,7 +1698,7 @@ public:
         cancelPendingRecovery();
         setBusy(true);
         setMessage({});
-        emit askPlayFavorite(bvid, cid);
+        emit askPlayFavorite("bilibili:" + bvid + u':' + QString::number(cid), false);
     }
 
     Q_INVOKABLE void playAllFavorites() {
@@ -1365,14 +1749,26 @@ signals:
     void searchChanged();
     void discoveryChanged();
     void askDiscovery(quint64 request, QString seed);
-    void askSearch(QString keyword, quint32 page);
+    void askSearch(quint64 request, QString keyword, quint32 page, QString scope);
     void lyricsChanged();
-    void askSubtitles(quint64 request, QString bvid, quint64 cid);
+    void askSubtitles(quint64 request, QString key, QString bvid, quint64 cid);
     void loginChanged();
+    void askRecent();
+    void askProviders();
+    void askConfigure(QString key, QString value);
+    void sourcesChanged();
+    void recentChanged();
     void accountChanged();
+    void askMusicLogin(QString provider, quint64 attempt);
+    void askMusicPoll(quint64 attempt);
+    void askMusicCommit(quint64 attempt);
+    void askMusicLogout(QString provider);
+    void askCatalog(quint64 request, QString id, QString kind, QString key);
+    void catalogReady(quint64 request, QString id, QString kind, QVariantList rows, QString error);
     void askGenerateLogin(quint64 attempt);
     void askPollLogin(quint64 attempt);
     void askCommitLogin(quint64 attempt);
+    void askRestoreMusic(QString id);
     void askRestoreLogin();
     void askCancelLogin(quint64 attempt);
     void askSignOut();
@@ -1381,6 +1777,7 @@ signals:
     void askParts(quint64 request, QString bvid);
     void askEnqueueVideo(QString bvid);
     void partsAvailable(quint64 request, QVariantMap video, QVariantList rows, QString error);
+    void askPlaySongs(QVariantList rows);
     void askPlayResult(QString bvid);
     void askImportLink(QString input);
     void importFinished(bool ok, QString error);
@@ -1401,11 +1798,11 @@ signals:
     void askLoadPlaylist(qint64 id);
     void askRefreshPlaylists();
     void askDeletePlaylist(qint64 id);
-    void askSetFavorite(QString bvid, quint64 cid, QString title, QString artist, QString cover, bool favorite);
-    void askPlayFavorite(QString bvid, quint64 cid);
+    void askSetFavorite(QString provider, QString sourceId, QString title, QString artist, QString cover, bool favorite);
+    void askPlayFavorite(QString key, bool recent);
     void askPlayAllFavorites();
     void askRefreshFavorites();
-    void askDiscoverArtists(QString seed);
+    void askDiscoverArtists(quint64 generation, QString seed);
     void askSetProgress(quint64 session, quint64 ms);
     void askSaveSeek(quint64 session, quint64 ms);
     void askSetVolume(float volume);
@@ -1431,7 +1828,7 @@ private:
         searchBusy_ = true;
         searchError_.clear();
         emit searchChanged();
-        emit askSearch(searchKeyword_, page);
+        emit askSearch(++searchRequest_, searchKeyword_, page, searchScope_);
     }
 
     /// 此刻的播放位置是否可信：续播 seek 未完成、或正在处理播放器错误（出错后进度会被重置）时不可信。
@@ -1552,7 +1949,7 @@ private:
         updatePlayIntent();
         media_->setAudioOutput(&output_);
         connectPlayer(media_, session);
-        videoPreview_.setMaster(media_);
+        videoPreview_.setMaster(media_, session != 0 && currentKey_.contains(":mv:"));
         emit mediaChanged();
     }
 
@@ -1630,12 +2027,30 @@ private:
         emit playbackRestoredChanged();
     }
 
+    QString liveCacheTag() const {
+        QString tag = biliActive_ ? cacheTags_.value("bilibili").toString() : QString();
+        for (const auto& value : providers_) {
+            const auto row = value.toMap();
+            const auto id = row["id"].toString();
+            if (id != "bilibili" && row["enabled"].toBool() && row["signedIn"].toBool() && cacheTags_.contains(id))
+                tag += ':' + cacheTags_.value(id).toString();
+        }
+        return tag.isEmpty() ? QString() : tag + ':' + curatedMode_;
+    }
+    void clearHome(const QString& id) {
+        if (id != "bilibili") {
+            for (const auto& kind : {"daily", "recommend", "artists"})
+                cache_.removeSection("home-" + id + "-" + kind);
+        }
+        cache_.removeSection("home-bilibili-home");
+        cache_.removeSection("home-bilibili-live");
+    }
     void trimStartupCache() {
         QTimer::singleShot(0, this, [this] { cache_.trim(coverThumbnail_, accountAvatar_); });
     }
 
     void requestRelated(const QString& seed, const QString& title) {
-        if (seed.isEmpty()) return;
+        if (!biliActive_ || seed.isEmpty()) return;
         relatedSeed_ = seed;
         relatedPendingTitle_ = title;
         relatedBusy_ = true;
@@ -1643,6 +2058,7 @@ private:
     }
 
     void applyDiscovery(quint64 request, const QString& seed, const QVariantList& rows, const QString& error) {
+        if (!biliActive_ || (seed.isEmpty() && request != discoveryRequest_)) return;
         if (!seed.isEmpty()) {
             if (request != relatedRequest_) return;
             if (!error.isEmpty() || rows.isEmpty()) {
@@ -1709,7 +2125,6 @@ private:
         append(discoveryRows_, true, 60);
         append(starters, true, 60);
         discoveryRows_ = merged;
-        hasRefreshedPicks_ = true;
         discoveryError_.clear();
         emit discoveryChanged();
         cache_.saveSection(QStringLiteral("music-picks"), {merged, {}, {}, true});
@@ -1759,7 +2174,7 @@ private:
             if (r.clearCurrent) {
                 state_ = QStringLiteral("idle");
                 emit stateChanged();
-                title_.clear(); artist_.clear(); updateCover({}); currentBvid_.clear();
+                title_.clear(); artist_.clear(); updateCover({}); currentBvid_.clear(); currentKey_.clear();
                 currentCid_ = 0;
                 entryId_ = 0;
                 refreshSubtitles();
@@ -1790,10 +2205,14 @@ private:
             entryId_ = info.entryId;
             emit sessionChanged();
         }
-        const bool sourceChanged = info.bvid != currentBvid_ || info.cid != currentCid_;
+        const bool sourceChanged = info.key != currentKey_ || info.bvid != currentBvid_ || info.cid != currentCid_;
+        currentKey_ = info.key;
         currentBvid_ = info.bvid;
         currentCid_ = info.cid;
-        if (info.firstCid != 0 && !info.bvid.isEmpty()) firstPartIds_.insert(info.bvid, QString::number(info.firstCid));
+        if (info.firstCid != 0 && !info.bvid.isEmpty()) {
+            firstPartIds_.insert(info.bvid, QString::number(info.firstCid));
+            if (favoriteIds_.contains(info.bvid + QStringLiteral(":0"))) emit askRefreshFavorites();
+        }
         title_ = info.title; artist_ = info.artist; updateCover(info.cover);
         if (sourceChanged) {
             refreshSubtitles();
@@ -1802,6 +2221,10 @@ private:
         emit displayChanged();
         markPlaybackRestored();
 
+        if (info.state == "playing" && lastRecentSession_ != info.session) {
+            lastRecentSession_ = info.session;
+            emit askRecent();
+        }
         if (info.state == QStringLiteral("playing") && !info.bvid.isEmpty()) {
             if (history_.value("lastPlayed").toString() != info.bvid) {
                 history_.setValue("lastPlayed", info.bvid);
@@ -1863,14 +2286,20 @@ private:
     bool subtitlesEnabled_ = false;
     bool subtitlesBusy_ = false;
     bool subtitleNeedsLogin_ = false;
+    QVariantMap cacheTags_, cachedHome_;
+    QHash<QString, QVariantMap> profiles_;
+    quint64 catalogRequest_ = 0;
+    QString loginProvider_ = "bilibili";
     QString accountName_, accountAvatar_, loginState_ = QStringLiteral("restoring"), loginQr_, loginError_;
     QString accountAvatarSource_;
     quint64 loginAttempt_ = 0;
     quint64 commentRequest_ = 0, partsRequest_ = 0;
     bool loginPolling_ = false;
-    QVariantList discoveryRows_ = toVideoRows(musea::starter_picks());
+    QVariantList discoveryRows_, providers_, recentRows_;
+    QString preferredNameProvider_, curatedMode_, backup_, currentKey_;
+    bool biliActive_ = false;
+    quint64 sourceGeneration_ = 0, lastRecentSession_ = 0, discoveryRequest_ = 0, searchRequest_ = 0;
     QVariantList relatedRows_;
-    bool hasRefreshedPicks_ = false;
     QSettings history_;
     QString cachedRelatedSeed_;
     QString discoveryError_, relatedSeed_, relatedTitle_, relatedPendingTitle_;
@@ -1884,7 +2313,7 @@ private:
     QVariantMap firstPartIds_;
     QVariantList artistRows_;
     bool artistRefreshed_ = false;
-    QString searchKeyword_, searchError_;
+    QString searchKeyword_, searchError_, searchScope_;
     int searchPage_ = 0;
     bool searchHasMore_ = false;
     bool searchBusy_ = false;

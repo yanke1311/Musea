@@ -7,6 +7,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SessionStoreTest {
+    @Test fun isolatedAccountsSurviveIndependentSignOut() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val stores = List(3) { SessionStore(context,"musea.fixture.provider.$it") }
+        try {
+            stores.forEachIndexed { i, store -> store.save("sample-$i".toByteArray()) }
+            stores[1].clear()
+            assertNull(stores[1].read())
+            assertEquals("sample-0", stores[0].read()?.decodeToString())
+            assertEquals("sample-2", stores[2].read()?.decodeToString())
+        } finally { stores.forEach { it.clear() } }
+    }
+
     @Test fun encryptReopenReplaceRejectTamperingAndClear() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val alias = "musea.fixture.session"

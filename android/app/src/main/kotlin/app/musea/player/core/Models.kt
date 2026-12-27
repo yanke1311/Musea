@@ -19,6 +19,12 @@ fun Exception.userText(): String = when (this) {
     is MuseaException.Network -> detail
     is MuseaException.Storage -> detail
     is MuseaException.Internal -> detail
+    is MuseaException.ProviderDisabled -> detail
+    is MuseaException.LoginRequired -> detail
+    is MuseaException.LoginExpired -> detail
+    is MuseaException.PermissionDenied -> detail
+    is MuseaException.PreviewOnly -> detail
+    is MuseaException.Unsupported -> detail
     else -> message ?: javaClass.simpleName
 }
 
@@ -60,10 +66,26 @@ data class Video(
 /** B 站接口给的图片地址有的是 http，而应用只放行 https（网络配置里只有回环代理能用 http），统一升级。 */
 fun String.httpsCover(): String = if (startsWith("http://", ignoreCase = true)) "https://" + substring(7) else this
 
-fun SearchItem.toVideo() = Video(bvid, title, author, cover.httpsCover(), duration)
+fun SearchItem.toVideo(): Video {
+    require(provider == "bilibili")
+    return Video(id, title, author, cover.httpsCover(), duration)
+}
+
+fun SearchItem.toTrack(): Track {
+    require(provider != "bilibili" && key == "$provider:$id")
+    return Track(provider, id, title, author, cover.httpsCover(), null, null)
+}
+
+val SearchItem.isVideo get() = kind.toInt() == 4
+fun providerName(id: String) = when (id) {
+    "bilibili" -> "哔哩哔哩"
+    "qqmusic" -> "QQ 音乐"
+    "netease" -> "网易云音乐"
+    else -> id
+}
 
 fun List<SearchItem>.distinctVideos(): List<Video> =
-    map { it.toVideo() }.distinctBy { it.bvid }
+    filter { it.provider == "bilibili" }.map { it.toVideo() }.distinctBy { it.bvid }
 
 /** 队列里的一首：一次入队一个条目。 */
 data class TrackInfo(
@@ -75,23 +97,32 @@ data class TrackInfo(
     val videoTitle: String,
     /** 多分 P 时的分 P 名；单 P 视频为 null。 */
     val partTitle: String?,
+    val key: String,
 ) {
+    val provider get() = key.substringBefore(':')
+    val isMv get() = key.substringAfter(':').startsWith("mv:")
     val series: String = seriesOf(videoTitle)
     /** 播放页的大标题：有分 P 名用分 P 名，否则是去掉栏目前缀的视频标题。 */
-    val name: String = partTitle ?: videoTitle.withoutSeries()
+    val name: String = if (bvid.isEmpty()) videoTitle else partTitle ?: videoTitle.withoutSeries()
     val isPart: Boolean = partTitle != null
 
-    val upLine: String get() = "UP · $up"
+    val upLine: String get() = if (bvid.isNotEmpty()) "UP · $up" else "${providerName(provider)} · $up"
 }
 
+val Track.key: String get() = "$provider:$sourceId"
+
 fun Track.toInfo(): TrackInfo {
+    val bili = provider == "bilibili"
+    val bvid = if (bili) sourceId.substringBefore(':') else ""
+    val cid = if (bili) sourceId.substringAfter(':').toLongOrNull() ?: 0L else 0L
+    val videoTitle = album.takeIf { bili }
     val video = videoTitle ?: title
     val part = if (videoTitle != null && title.length > video.length + 3 && title.startsWith("$video · ")) {
         title.substring(video.length + 3)
     } else {
         null
     }
-    return TrackInfo(null, bvid, cid, cover.httpsCover(), artist, video, part)
+    return TrackInfo(null, bvid, cid, cover.httpsCover(), artist, video, part, key)
 }
 
 data class QueueEntry(val entryId: Long, val track: TrackInfo) {

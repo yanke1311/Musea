@@ -3,7 +3,7 @@ import QtQuick
 // 设计 token：品牌绿单强调色，变化的颜色由 ThemePalette 提供。
 QtObject {
     readonly property color bgWindow: ThemePalette.colors.window
-    readonly property color bgContent: "#ffffff"
+    readonly property color bgContent: ThemePalette.dark ? "#202328" : "#ffffff"
     readonly property color bgInset: ThemePalette.colors.inset
     readonly property color bgHover: Qt.alpha(text1, 0.055)
     readonly property color bgPressed: Qt.alpha(text1, 0.09)
@@ -18,12 +18,12 @@ QtObject {
     readonly property color heroDeep: ThemePalette.colors.heroDeep
     readonly property color stageTop: ThemePalette.colors.stage
     readonly property color record: ThemePalette.colors.record
-    readonly property color text1: "#172420"
-    readonly property color text2: "#606d68"
-    readonly property color text3: "#88958f"
-    readonly property color divider: Qt.rgba(0, 0, 0, 0.08)
+    readonly property color text1: ThemePalette.dark ? "#f1f4f3" : "#172420"
+    readonly property color text2: ThemePalette.dark ? "#bcc8c5" : "#606d68"
+    readonly property color text3: ThemePalette.dark ? "#9aa7a3" : "#88958f"
+    readonly property color divider: ThemePalette.dark ? "#22ffffff" : Qt.rgba(0, 0, 0, 0.08)
     readonly property color danger: "#F04C4C"
-    readonly property color dangerInk: "#a3312a"
+    readonly property color dangerInk: ThemePalette.dark ? "#ff9991" : "#a3312a"
     readonly property int sidebarWidth: Math.max(180, Math.min(280, ThemePalette.sidebarWidth))
     readonly property int topbarHeight: 64
     readonly property int playerHeight: 84
@@ -52,7 +52,11 @@ QtObject {
     function hueFor(name) {
         let hash = 0
         for (let i = 0; i < name.length; i++) hash = (hash * 31 + name.charCodeAt(i)) >>> 0
-        return contentHues[hash % contentHues.length]
+        const hue = contentHues[hash % contentHues.length]
+        return ThemePalette.dark ? Object.assign({}, hue, {
+            tint: Qt.tint(bgContent, Qt.alpha(Qt.color(hue.top), 0.19)),
+            deep: ThemePalette.mix(Qt.color(hue.deep), 1, 0.57)
+        }) : hue
     }
     readonly property color surfaceSoft: Qt.tint(bgContent, Qt.alpha(bgInset, 0.55))
     readonly property real fontScale: Math.max(85, Math.min(125, ThemePalette.fontScale)) / 100

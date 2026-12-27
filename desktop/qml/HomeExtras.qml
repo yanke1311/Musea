@@ -9,6 +9,8 @@ ColumnLayout {
     required property int dayNumber
     required property QtObject controller
     property bool motionEnabled: true
+    property bool showArtists: true
+    property bool artistsOnly: false
     property Item letterSlot
     signal search(string keyword)
     Theme { id: theme }
@@ -16,12 +18,10 @@ ColumnLayout {
 
     property int artistOffset: 0
     property int letterOffset: 0
-    // Each excerpt was checked against the hot comments for this exact release.
+    // 没有已授权的在线评论来源时使用独立编辑短笺，不冒充平台用户评论。
     readonly property var letters: [
-        { song: "十年", artist: "陈奕迅", album: "黑白灰",
-            excerpt: "很久以后，听《十年》，看到的不再是陈奕迅的心情，而是自己的心情。" },
-        { song: "追梦赤子心", artist: "GALA", album: "追梦痴子心",
-            excerpt: "这首歌最棒的就是副歌部分，高音一点都不做作，就算是破音也只是更添色彩" }
+        { song: "海浪", artist: "deca joins", excerpt: "坐过一站也没关系。等这首歌放完，再沿着河边慢慢走回去，就当给自己多放了十分钟的假。" },
+        { song: "旅行的意义", artist: "陈绮贞", excerpt: "列车穿过隧道，阳光一下落在对面的空座上。那一刻我才发现，耳机里的歌已经陪我走了好远。" }
     ]
     // 艺人列表来自 Controller：精选（内置保底）+ 热门（音乐区周榜）+ 猜你喜欢（以个人听歌为种子）
     readonly property var artists: extras.controller?.artistRows ?? []
@@ -42,10 +42,11 @@ ColumnLayout {
 
     ColumnLayout {
         Layout.fillWidth: true
+        visible: extras.showArtists && extras.artists.length > 0
         spacing: 12
         RowLayout {
             Layout.fillWidth: true
-            Label { objectName: "artistHeading"; text: "找艺人与音乐 UP 主"; font.pixelSize: theme.title; font.weight: Font.DemiBold; color: theme.text1 }
+            Label { objectName: "artistHeading"; text: extras.controller.biliActive ? "音乐 UP 主" : "找艺人与音乐 UP 主"; font.pixelSize: theme.title; font.weight: Font.DemiBold; color: theme.text1 }
             Item { Layout.fillWidth: true }
             MuseaButton { objectName: "nextArtistPage"; text: "换一组"; onClicked: extras.artistOffset = (extras.artistOffset + 1) % extras.artistPages }
         }
@@ -131,6 +132,7 @@ ColumnLayout {
 
     ColumnLayout {
         id: letterSection
+        visible: !extras.artistsOnly
         objectName: "homeLetter"
         parent: extras.letterSlot || extras
         Layout.fillWidth: true
@@ -349,7 +351,7 @@ ColumnLayout {
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
                         text: "《" + extras.letter.song + "》 · " + extras.letter.artist
-                            + " · " + extras.letter.album + " · 网易云音乐热评节选"
+                            + (extras.hasOnlineLetter ? " · " + extras.letter.album + " · 网易云音乐热评节选" : " · Musea 编辑来信")
                         textFormat: Text.PlainText
                         font.pixelSize: theme.caption
                         color: theme.text2

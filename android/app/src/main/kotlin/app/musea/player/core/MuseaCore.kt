@@ -1,6 +1,14 @@
 package app.musea.player.core
 
 import android.content.Context
+import coil3.SingletonImageLoader
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -15,8 +23,8 @@ import java.util.concurrent.Executors
 /**
  * Rust core 的唯一入口。
  *
- * 播放库的调用落在一条线程上，搜索和账号单独串行（等价于桌面端独占 Library 的播放 Worker 线程）：
- * 这些调用同步阻塞、内含网络，既不能卡界面，也要保证单一写入口。
+ * 播放库只有一个写线程，登录和 B 站私有 API 复用同一个账号客户端。
+ * 目录请求独立执行，Rust 注册表共享有效会话。
  */
 object MuseaCore {
     data class Account(val name: String = "", val face: String = "")
@@ -30,49 +38,137 @@ object MuseaCore {
     private var lastCaptions: CaptionEntry? = null
     private var player: PlayerLibrary? = null
     private lateinit var dataDir: String
-    private lateinit var sessions: SessionStore
+    private lateinit var sessions: Map<String, SessionStore>
+    private val locks = listOf("bilibili", "qqmusic", "netease").associateWith { Mutex() }
+    private val background = Dispatchers.IO.limitedParallelism(4)
+    val profiles = MutableStateFlow<Map<String, Account>>(emptyMap())
+    val scopes = MutableStateFlow<Map<String, String>>(emptyMap())
+    val liked = MutableStateFlow<Set<String>>(emptySet())
+    val active = MutableStateFlow<List<String>>(emptyList())
+    val preferred = MutableStateFlow("")
     val account = MutableStateFlow(Account())
+    val providers = MutableStateFlow<List<musea.core.ProviderStatus>>(emptyList())
+    val curatedMode = MutableStateFlow("light")
     val accountNotice = MutableStateFlow("")
+    val restoring = MutableStateFlow(true)
+
+    suspend fun syncSources() = library { lib ->
+        lib.syncSources()
+        providers.value = lib.providers()
+        curatedMode.value = lib.curatedMode()
+        val available = providers.value.filter { it.active }.map { it.id }
+        if (available != active.value) liked.value = lib.favorites().map { it.key }.toSet()
+        active.value = available
+        preferred.value = lib.preferredProvider().takeIf { it in active.value } ?: active.value.firstOrNull().orEmpty()
+        account.value = profiles.value["bilibili"]?.takeIf { "bilibili" in active.value } ?: Account()
+    }
+
+    fun favoriteChanged(key: String, added: Boolean) {
+        liked.update { if (added) it + key else it - key }
+    }
+
+    suspend fun clearCache(context: Context) = withContext(Dispatchers.IO) {
+        sessions.keys.forEach { HomeCache.clear(it, includeMixed = true) }
+        val images = SingletonImageLoader.get(context)
+        images.memoryCache?.clear()
+        images.diskCache?.clear()
+        Settings.clearDiscovery()
+    }
+
+    suspend fun prefer(id: String) {
+        library { it.setPreferredProvider(id) }
+        syncSources()
+    }
 
     fun init(context: Context) {
         dataDir = File(context.filesDir, "data").absolutePath
-        sessions = SessionStore(context)
-        CoroutineScope(network).launch {
+        HomeCache.init(context)
+        sessions = locks.keys.associateWith { id ->
+            SessionStore(context, if (id == "bilibili") "musea.bili.v1" else "musea.$id.v1")
+        }
+        CoroutineScope(SupervisorJob() + background).launch {
             try {
-                val saved = sessions.read() ?: return@launch
+                syncSources()
+                supervisorScope {
+                    providers.value.filter { it.enabled }.forEach { source -> launch { restoreAccount(source.id) } }
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                accountNotice.value = "账号初始化失败"
+            } finally { restoring.value = false }
+        }
+    }
+
+    private fun profile(id: String, client: VideoSearch) {
+        val row = client.accounts(id).first { it.provider == id }
+        profiles.update { it + (id to Account(row.name, row.avatar)) }
+    }
+
+    suspend fun restoreAccount(id: String) = withContext(background) {
+        locks.getValue(id).withLock {
+            try {
+                syncSources()
+                if (id in active.value || providers.value.none { it.id == id && it.enabled }) return@withLock
+                val saved = sessions.getValue(id).read() ?: return@withLock
                 try {
-                    search {
-                        lastCaptions = null
-                        account.value = Account(it.restoreSession(saved), it.accountFace())
+                    val tag = musea.core.savedCacheTag(id, saved)
+                    if (tag.isBlank()) { accountNotice.value = "登录状态已过期，请重新扫码"; return@withLock }
+                    scopes.update { it + (id to tag) }
+                    val restore: (VideoSearch) -> Unit = { client ->
+                        if (client.restoreProvider(id, saved)) profile(id, client)
                     }
+                    if (id == "bilibili") search(restore) else VideoSearch().use(restore)
                 } finally { saved.fill(0) }
             } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (e is CancellationException) throw e
                 accountNotice.value = "上次登录未恢复，请检查网络或重新扫码"
+            } finally {
+                syncSources()
+                // 恢复期间允许预读缓存，验证失败后必须撤回该来源。
+                if (id !in active.value) scopes.update { it - id }
             }
         }
     }
 
-    suspend fun confirmLogin(attempt: Long) = search { client ->
-        val name = client.commitLogin(attempt)
-        accountNotice.value = try {
-            val saved = client.sessionBytes()
-            try { sessions.save(saved) } finally { saved.fill(0) }
-            ""
-        } catch (_: Exception) {
-            sessions.clear()
-            "未能保存登录状态，仅本次运行有效"
+    suspend fun confirmLogin(attempt: Long, id: String) = withContext(NonCancellable) {
+        locks.getValue(id).withLock {
+            search { client ->
+                if (id == "bilibili") client.commitLogin(attempt) else check(client.musicCommit(attempt) == id)
+                profile(id, client)
+                val saved = client.exportSession(id)
+                try {
+                    sessions.getValue(id).save(saved)
+                    scopes.update { it + (id to musea.core.savedCacheTag(id, saved)) }
+                    accountNotice.value = ""
+                } catch (_: Exception) {
+                    scopes.update { it - id }
+                    accountNotice.value = "登录未保存，仅本次运行有效"
+                } finally { saved.fill(0) }
+                if (id == "bilibili") lastCaptions = null
+            }
+            syncSources()
         }
-        lastCaptions = null
-        account.value = Account(name, client.accountFace())
     }
 
-    suspend fun signOut() = search { client ->
-        sessions.clear()
-        client.signOut()
-        lastCaptions = null
-        account.value = Account()
-        accountNotice.value = ""
+    suspend fun signOut(id: String) = withContext(NonCancellable + background) {
+        locks.getValue(id).withLock {
+            sessions.getValue(id).clear()
+            search { client ->
+                if (id == "bilibili") { client.signOut(); lastCaptions = null } else client.musicLogout(id)
+            }
+            profiles.update { it - id }
+            scopes.update { it - id }
+            accountNotice.value = ""
+            syncSources()
+            HomeCache.clear(id, includeMixed = true)
+            if (id == "bilibili") Settings.clearDiscovery()
+        }
+    }
+
+    /** 独立只读请求，避免头像和 MV 查询阻塞扫码轮询。 */
+    suspend fun <T> catalog(block: (VideoSearch) -> T): T = withContext(background) {
+        try { VideoSearch().use(block) }
+        catch (e: musea.core.MuseaException.LoginExpired) { syncSources(); throw e }
     }
 
     /** 把调用切到 core 线程执行。 */

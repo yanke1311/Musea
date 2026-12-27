@@ -6,16 +6,22 @@ import QtQuick.Layouts
 Item {
     id: searchPage
     signal showParts(string bvid, string title, Item source)
+    signal scopeSelected()
     signal trySearch(string keyword)
     signal historyUpdated(var terms)
     Theme { id: theme }
     required property QtObject controller
+    readonly property bool connected: (controller.activeAccounts ?? []).length > 0 || controller.biliActive === true
+    property string scope: ""
+    readonly property var sources: controller.activeAccounts ?? []
+    onSourcesChanged: if (!sources.some(s => s.id === scope)) scope = ""
+    readonly property bool loading: connected && !blankQuery && controller.searchBusy
     property bool blankQuery: false
     property var recentSearches: []
     readonly property var suggestions: {
-        if (!blankQuery) return []
+        if (!connected || !blankQuery || (scope && scope !== "bilibili")) return []
         const result = []
-        const rows = controller.discoveryRows
+        const rows = controller.biliActive ? controller.discoveryRows : []
         for (let i = 0; i < rows.length && result.length < 8; ++i) {
             const keyword = (rows[i].author || "").trim()
             if (keyword && result.indexOf(keyword) === -1)
@@ -42,35 +48,65 @@ Item {
         anchors.fill: parent
         anchors.margins: 0
         spacing: 0
-
+        RowLayout {
+            visible: searchPage.sources.length > 1
+            Layout.leftMargin: 32
+            Layout.topMargin: 10
+            Repeater {
+                model: [{id:"",name:"全部音源"}].concat(searchPage.sources)
+                delegate: MuseaButton {
+                    required property var modelData
+                    text: modelData.name
+                    emphasis: searchPage.scope === modelData.id ? "primary" : "secondary"
+                    onClicked: {
+                        if (searchPage.scope === modelData.id) return
+                        searchPage.scope = modelData.id
+                        searchPage.scopeSelected()
+                    }
+                }
+            }
+        }
         Label {
             Layout.fillWidth: true
-            visible: !searchPage.blankQuery && text.length > 0
+            visible: !searchPage.loading && !searchPage.blankQuery && text.length > 0
             wrapMode: Text.Wrap
             lineHeight: theme.leading
             lineHeightMode: Text.ProportionalHeight
             color: searchPage.controller.searchError.length > 0 ? theme.danger : theme.text2
             text: searchPage.controller.searchError ||
-                  (searchPage.controller.searchBusy ? "正在搜索…" :
-                   (searchPage.controller.searchPage === 0 ? "在顶部搜索框输入歌名、歌手或 UP 主。" :
-                    (results.count === 0 ? "没有找到匹配的视频，换个关键词试试。" : "")))
+                  (searchPage.controller.searchPage === 0 ? "在顶部搜索框输入歌名、歌手或 UP 主。" :
+                    (results.count === 0 ? "没有找到匹配的内容，换个关键词试试。" : ""))
             textFormat: Text.PlainText
             Layout.topMargin: 24
             Layout.leftMargin: 32
             Layout.rightMargin: 32
         }
 
+        SkeletonRows {
+            visible: searchPage.loading
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            Layout.margins: 32
+            kind: "search"
+            count: 10
+        }
         ListView {
             id: results
+            visible: !searchPage.loading
             objectName: "searchEntries"
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.topMargin: 12
-            model: searchPage.blankQuery ? searchPage.controller.discoveryRows.slice(0, 6) : searchPage.controller.searchRows
+            model: {
+                if (!searchPage.connected) return []
+                const rows = searchPage.blankQuery ? (searchPage.controller.biliActive ? searchPage.controller.discoveryRows.slice(0,6) : []) : searchPage.controller.searchRows
+                return rows.filter(item => (!searchPage.scope || searchPage.scope === (item.provider || "bilibili"))
+                    && (item.provider ? searchPage.sources.some(s => s.id === item.provider) : searchPage.controller.biliActive))
+            }
             header: ColumnLayout {
                 width: results.width - 64
                 x: 32
-                visible: searchPage.blankQuery
+                visible: searchPage.connected && searchPage.blankQuery
                 height: visible ? implicitHeight : 0
                 spacing: 12
 
@@ -129,11 +165,12 @@ Item {
                     }
                 }
                 SectionHeading { Layout.topMargin: 8; text: "随便听听" }
+                SkeletonRows { Layout.fillWidth: true; kind: "search"; visible: searchPage.blankQuery && !results.count && searchPage.controller.discoveryBusy }
                 Label {
                     Layout.fillWidth: true
                     Layout.bottomMargin: 12
-                    visible: searchPage.blankQuery && results.count === 0
-                    text: searchPage.controller.discoveryBusy ? "正在加载音乐精选…" : "暂无音乐精选，可以在顶部搜索歌曲。"
+                    visible: searchPage.blankQuery && results.count === 0 && !searchPage.controller.discoveryBusy
+                    text: "暂无音乐精选，可以在顶部搜索歌曲。"
                     color: theme.text2
                     wrapMode: Text.Wrap
                 }
@@ -150,8 +187,9 @@ Item {
                 leftPadding: 12
                 rightPadding: 12
                 enabled: !searchPage.controller.busy
+                readonly property bool video: !modelData.provider || modelData.provider === "bilibili"
                 Accessible.name: "播放 " + modelData.title
-                onClicked: searchPage.controller.playResult(modelData.bvid)
+                onClicked: video ? searchPage.controller.playResult(modelData.bvid) : searchPage.controller.playSongs([modelData])
                 background: Rectangle {
                     radius: theme.radiusCover
                     color: row.pressed ? theme.bgPressed : row.hovered || more.opened ? theme.bgHover : "transparent"
@@ -200,9 +238,12 @@ Item {
                             textFormat: Text.PlainText
                         }
                     }
+                    SourceBadge { visible: !!row.modelData.provider; provider: row.modelData.provider || "" }
+
                     Label { text: row.modelData.duration; font.family: theme.numericFont; textFormat: Text.PlainText; color: theme.text2; font.pixelSize: theme.caption }
                     ToolButton {
                         id: actions
+                        visible: row.video
                         objectName: "searchRowActions"
                         Layout.preferredWidth: 34
                         Layout.preferredHeight: 34

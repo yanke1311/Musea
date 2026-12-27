@@ -159,7 +159,7 @@ fun MuseaRoot(engine: PlaybackEngine, prefs: Prefs, searchVm: SearchViewModel) {
     val focus = LocalFocusManager.current
     val listening = state.now.track?.takeIf { state.isPlaying }
     LaunchedEffect(listening?.bvid) {
-        if (listening != null) app.musea.player.core.Settings.rememberPlayed(listening.bvid, listening.videoTitle)
+        if (listening != null && listening.bvid.isNotBlank()) app.musea.player.core.Settings.rememberPlayed(listening.bvid, listening.videoTitle)
     }
     val playerShown = playerOpen && state.now.track != null
     val origin = remember { mutableStateOf<Any>(NowCoverKey) }
@@ -299,6 +299,8 @@ private fun MainPage(
     onTab: (Tab) -> Unit,
     onOpenPlayer: () -> Unit,
 ) {
+    val active by app.musea.player.core.MuseaCore.active.collectAsStateWithLifecycle()
+    LaunchedEffect(active) { searchVm.sourcesChanged(active) }
     val tabState = rememberSaveableStateHolder()
     Column(Modifier.fillMaxSize().statusBarsPadding().imePadding()) {
         Box(Modifier.weight(1f)) {
@@ -310,7 +312,7 @@ private fun MainPage(
                 tabState.SaveableStateProvider(current.name) {
                     when (current) {
                         Tab.HOME -> HomeScreen()
-                        Tab.SEARCH -> SearchScreen(searchVm)
+                        Tab.SEARCH -> if (active.isNotEmpty()) SearchScreen(searchVm) else app.musea.player.ui.home.SourcePrompt()
                         Tab.LIBRARY -> LibraryScreen()
                     }
                 }
@@ -359,13 +361,14 @@ private fun MiniPlayer(state: PlayerUiState, onOpen: () -> Unit) {
             Cover(track.cover, Modifier.size(44.dp), shape = RoundedCornerShape(10.dp), sharedKey = NowCoverKey)
             Column(Modifier.weight(1f).padding(start = 10.dp)) {
                 Text(track.name, style = textStyle(14, 600, 1.32f, color = Ink.Text), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    track.upLine,
-                    style = textStyle(12, 400, color = Ink.Text.copy(alpha = 0.63f)),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 3.dp),
-                )
+                Row(Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                    app.musea.player.ui.components.SourceMark(track.provider, 13.dp)
+                    Text(
+                        track.upLine, Modifier.padding(start = 4.dp),
+                        style = textStyle(12, 400, color = Ink.Text.copy(alpha = 0.63f)),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             GlyphBtn(if (state.now.favorite) MuseaIcons.HeartFilled else MuseaIcons.Heart, Ink.Heart, modifier = Modifier.favoritePulse(state.now.favorite), iconSize = 23.dp, width = 37.dp, height = 44.dp) {
                 engine.toggleFavorite()

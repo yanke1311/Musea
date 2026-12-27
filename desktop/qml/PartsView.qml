@@ -1,6 +1,5 @@
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Effects
 import QtQuick.Layouts
 
 ColumnLayout {
@@ -76,26 +75,10 @@ ColumnLayout {
     RowLayout {
         Layout.fillWidth: true
         spacing: 12
-        Item {
+        CoverArtwork {
             Layout.preferredWidth: 58
             Layout.preferredHeight: 58
-            Rectangle {
-                anchors.fill: parent
-                radius: theme.radiusCover
-                color: theme.accentSoft
-                LineIcon { anchors.centerIn: parent; name: "music"; color: theme.accentDeep }
-            }
-            Image {
-                anchors.fill: parent
-                source: pane.video.cover || (pane.bvid === pane.controller.currentBvid ? pane.controller.cover : "")
-                fillMode: Image.PreserveAspectCrop
-                sourceSize.width: 116
-                asynchronous: true
-                visible: status === Image.Ready
-                layer.enabled: visible
-                layer.effect: MultiEffect { maskEnabled: true; maskSource: coverMask }
-            }
-            Rectangle { id: coverMask; anchors.fill: parent; radius: theme.radiusCover; visible: false; layer.enabled: true }
+            source: pane.video.cover || (pane.bvid === pane.controller.currentBvid ? pane.controller.cover : "")
         }
         ColumnLayout {
             Layout.fillWidth: true
@@ -238,14 +221,15 @@ ColumnLayout {
         Layout.fillWidth: true
         Layout.fillHeight: true
         visible: !pane.hasParts
+        SkeletonRows { anchors.fill: parent; kind: "part"; count: 10; visible: pane.request !== 0 }
         ColumnLayout {
             anchors.centerIn: parent
             width: parent.width - 24
             spacing: 10
-            BusyIndicator { Layout.alignment: Qt.AlignHCenter; running: pane.request !== 0; visible: running; palette.dark: theme.accent }
+            visible: pane.request === 0
             Label {
                 Layout.fillWidth: true
-                text: pane.request !== 0 ? "正在加载选集…" : pane.error || "这个视频没有可用选集。"
+                text: pane.error || "这个视频没有可用选集。"
                 textFormat: Text.PlainText
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.Wrap

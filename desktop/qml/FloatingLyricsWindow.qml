@@ -37,6 +37,7 @@ Window {
             spacing: 8
             Label {
                 id: caption
+                objectName: "floatingCaption"
                 readonly property bool isLyric: text.length > 0 && text !== floating.status
                 Layout.fillWidth: true
                 horizontalAlignment: Text.AlignHCenter

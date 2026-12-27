@@ -89,7 +89,7 @@ pub async fn fetch(
     parse(&json, page)
 }
 
-fn checked(result: Result<reqwest::Response, reqwest::Error>) -> Result<reqwest::Response, Error> {
+pub(crate) fn checked(result: Result<reqwest::Response, reqwest::Error>) -> Result<reqwest::Response, Error> {
     let response = result.map_err(|e| Error::Network(e.without_url().to_string()))?;
     match response.status() {
         StatusCode::PRECONDITION_FAILED | StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN => {
@@ -103,7 +103,7 @@ fn checked(result: Result<reqwest::Response, reqwest::Error>) -> Result<reqwest:
     }
 }
 
-fn parse(json: &str, page: u32) -> Result<Page, Error> {
+pub(crate) fn parse(json: &str, page: u32) -> Result<Page, Error> {
     let response: Response = serde_json::from_str(json)
         .map_err(|_| Error::Network("B 站返回了无法识别的搜索结果".into()))?;
     if response.code != 0 {

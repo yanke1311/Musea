@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Musea VERSION 0.1.10 LANGUAGES CXX)
+project(Musea VERSION 0.1.11 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -27,13 +27,14 @@ if(APPLE)
     enable_language(OBJCXX)
     find_library(APPKIT_FRAMEWORK AppKit REQUIRED)
     find_library(SECURITY_FRAMEWORK Security REQUIRED)
+    find_library(SYSTEM_CONFIGURATION_FRAMEWORK SystemConfiguration REQUIRED)
     set_source_files_properties(desktop/fonts/OFL-Source-Han-Sans.txt PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
     target_sources(Musea PRIVATE desktop/window_mac.mm desktop/fonts/OFL-Source-Han-Sans.txt)
     set_source_files_properties(desktop/icons/musea.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
     target_sources(Musea PRIVATE desktop/icons/musea.icns)
     set_target_properties(Musea PROPERTIES MACOSX_BUNDLE_ICON_FILE musea.icns)
     target_link_libraries(Musea PRIVATE ${APPKIT_FRAMEWORK})
-    target_link_libraries(musea_bridge PUBLIC ${SECURITY_FRAMEWORK})
+    target_link_libraries(musea_bridge PUBLIC ${SECURITY_FRAMEWORK} ${SYSTEM_CONFIGURATION_FRAMEWORK})
 elseif(WIN32)
     enable_language(RC)
     target_sources(Musea PRIVATE desktop/icons/musea.rc)
@@ -53,9 +54,15 @@ qt_add_qml_module(Musea URI Musea VERSION 1.0 QML_FILES
     desktop/qml/Main.qml
     desktop/qml/Theme.qml
     desktop/qml/ThemePalette.qml
+    desktop/qml/AccountAvatar.qml
+    desktop/qml/SourceBadge.qml
+    desktop/qml/MusicCatalog.qml
     desktop/qml/Sidebar.qml
     desktop/qml/NavItem.qml
     desktop/qml/TopBar.qml
+    desktop/qml/LiveFeed.qml
+    desktop/qml/Skeleton.qml
+    desktop/qml/SkeletonRows.qml
     desktop/qml/HomePage.qml
     desktop/qml/HomeExtras.qml
     desktop/qml/VideoCard.qml

@@ -9,7 +9,7 @@ MuseaDialog {
     required property QtObject controller
     required property QtObject preferences
     property QtObject updates: null
-    signal requestAccount()
+    signal requestAccount(string provider)
     signal requestWindowReset()
     signal requestCustomAccent(Item source)
     Theme {
@@ -44,15 +44,18 @@ MuseaDialog {
             icon: "music",
             description: "调整沉浸页歌词的显示与时间。"
         },
-        {
-            title: "关于",
-            icon: "refresh",
-            description: "查看当前版本，检查是否有新版本。"
-        },
-        { title: "账号", icon: "account", description: "打开 B 站账号管理。" },
-        { title: "快捷键", icon: "search", description: "查看主窗口可用的快捷键。" }
+        { title: "音源插件", icon: "playing", description: "管理参与搜索、推荐和播放的来源。" },
+        { title: "账号", icon: "account", description: "点选账号设置首页显示名。QQ 音乐与网易云音乐使用非官方接口，可播放内容以账号权限为准。" + (["osx", "windows"].includes(Qt.platform.os) ? "登录态保存在系统凭据库，退出账号时清除。" : "扫码仅本次运行有效。") },
+        { title: "快捷键", icon: "search", description: "查看主窗口可用的快捷键。" },
+        { title: "关于", icon: "refresh", description: "查看当前版本及更新信息。" }
     ]
-    onAboutToShow: section = 0
+    readonly property var sources: controller.providers ?? []
+    readonly property var accounts: controller.activeAccounts ?? []
+    function presentSection(index, source) {
+        section = index
+        present(source)
+    }
+    onClosed: section = 0
     title: "设置"
     symbol: "settings"
     background: Rectangle {
@@ -463,6 +466,15 @@ MuseaDialog {
                                 }
                             }
                             SettingRow {
+                                label: "深色外观"
+                                SettingSwitch {
+                                    objectName: "darkTheme"
+                                    checked: dialog.preferences.dark === true
+                                    Accessible.name: "深色外观"
+                                    onToggled: dialog.preferences.dark = checked
+                                }
+                            }
+                            SettingRow {
                                 visible: Qt.platform.os === "windows" || Qt.platform.os === "linux"
                                 label: "沉浸式标题栏"
                                 SettingSwitch {
@@ -582,7 +594,7 @@ MuseaDialog {
                             }
                         }
                         SettingCard {
-                            visible: dialog.section === 3
+                            visible: dialog.section === 6
                             SettingRow {
                                 divided: false
                                 label: "当前版本 " + Qt.application.version
@@ -648,16 +660,95 @@ MuseaDialog {
                                 color: theme.text2
                             }
                         }
+                        Label {
+                            visible: dialog.section === 6 && !!dialog.controller.databaseBackup
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            wrapMode: Text.WrapAnywhere
+                            color: theme.text2
+                            text: "升级前备份：" + (dialog.controller.databaseBackup ?? "")
+                        }
+                        SettingCard {
+                            visible: dialog.section === 3
+                            Repeater {
+                                model: dialog.sources
+                                delegate: SettingRow {
+                                    required property var modelData
+                                    required property int index
+                                    divided: index > 0
+                                    label: modelData.name
+                                    Label {
+                                        Layout.maximumWidth: 250
+                                        wrapMode: Text.Wrap
+                                        color: theme.text2
+                                        font.pixelSize: theme.caption
+                                        text: !modelData.enabled ? "已停用" : modelData.notice ? "待接入" : modelData.signedIn ? "已登录" : "待登录"
+                                    }
+                                    SettingSwitch {
+                                        checked: modelData.enabled
+                                        Accessible.name: "启用" + modelData.name
+                                        onToggled: dialog.controller.configureProvider(modelData.id, checked ? "on" : "off")
+                                    }
+                                }
+                            }
+                        }
+                        SettingCard {
+                            visible: dialog.section === 3
+                            SettingRow {
+                                label: "音乐现场 · 内置精品补充"
+                                divided: false
+                                SettingChoice {
+                                    Layout.preferredWidth: 154
+                                    model: ["少量补充", "仅候选不足时", "不使用"]
+                                    currentIndex: Math.max(0, ["light","fallback","off"].indexOf(dialog.controller.curatedMode))
+                                    onActivated: index => dialog.controller.configureProvider("curated", ["light","fallback","off"][index])
+                                }
+                            }
+                        }
+                        Label {
+                            visible: dialog.section === 3
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            text: "少量补充时，每两批最多一条，排在第三位。停用音源会隐藏相关内容，保留本地歌单和收藏。"
+                            color: theme.text2
+                        }
+                        RowLayout {
+                            visible: dialog.section === 4
+                            spacing: 14
+                            AccountAvatar { accounts: dialog.accounts; Layout.preferredWidth: 70; Layout.preferredHeight: 70 }
+                            Label {
+                                textFormat: Text.PlainText
+                                text: dialog.accounts.length ? (dialog.controller.displayName + "  ·  已登录 " + dialog.accounts.length + " 个平台") : "尚未登录"
+                                font.weight: Font.DemiBold
+                                color: theme.text1
+                            }
+                        }
                         SettingCard {
                             visible: dialog.section === 4
-                            SettingRow {
-                                label: "B 站账号"
-                                divided: false
-                                MuseaButton {
-                                    text: "管理账号"
-                                    onClicked: {
-                                        dialog.close()
-                                        dialog.requestAccount()
+                            Repeater {
+                                model: dialog.sources
+                                delegate: SettingRow {
+                                    id: accountRow
+                                    required property var modelData
+                                    required property int index
+                                    divided: index > 0
+                                    label: modelData.name
+                                    SourceBadge { provider: accountRow.modelData.id }
+                                    Button {
+                                        flat: true
+                                        Layout.maximumWidth: 220
+                                        visible: accountRow.modelData.enabled && accountRow.modelData.signedIn
+                                        text: (accountRow.modelData.nickname || "") + (accountRow.modelData.primary ? "  · 显示名" : "")
+                                        onClicked: dialog.controller.configureProvider("nickname", accountRow.modelData.id)
+                                    }
+                                    MuseaButton {
+                                        text: !accountRow.modelData.enabled ? "启用插件" : accountRow.modelData.notice ? "暂未接入" : accountRow.modelData.signedIn ? "退出登录" : "扫码登录"
+                                        enabled: !accountRow.modelData.enabled || !accountRow.modelData.notice
+                                        onClicked: {
+                                            if (!accountRow.modelData.enabled) dialog.controller.configureProvider(accountRow.modelData.id, "on")
+                                            else if (accountRow.modelData.signedIn) dialog.controller.signOut(accountRow.modelData.id)
+                                            else dialog.requestAccount(accountRow.modelData.id)
+                                        }
                                     }
                                 }
                             }
@@ -671,6 +762,10 @@ MuseaDialog {
                                     text: Qt.platform.os === "osx" ? "⌘ ," : "Ctrl + ,"
                                     color: theme.text2
                                 }
+                            }
+                            SettingRow {
+                                label: "搜索音乐"
+                                Label { text: Qt.platform.os === "osx" ? "⌘ K" : "Ctrl + K"; color: theme.text2 }
                             }
                             SettingRow {
                                 label: "关闭弹窗或退出沉浸页"

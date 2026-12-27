@@ -62,16 +62,23 @@ internal data class Lyrics(
 @Composable
 internal fun rememberLyrics(track: TrackInfo, retry: Int): Lyrics {
     val account by MuseaCore.account.collectAsState()
-    return key(track.bvid, track.cid, account, retry) {
-        val value by produceState(Lyrics()) {
+    if (track.isMv) return Lyrics(message = "", label = "")
+    val bili = track.bvid.isNotBlank()
+    if (bili && !LocalPrefs.current.subtitles) return Lyrics(message = "B 站字幕已关闭")
+    return key(track.key, account, retry) {
+        val value by produceState(if(bili) Lyrics() else Lyrics(message = "正在读取歌词…", label = "")) {
             value = try {
-                val data = MuseaCore.captions(track.bvid, track.cid)
-                Lyrics(data.lines, if (data.needsLogin) "登录后查看字幕" else "此分 P 暂无字幕", data.needsLogin,
-                    label = if (data.language.isBlank() || data.language.startsWith("ai-")) "AI 字幕" else "CC 字幕")
+                val data = if (bili) MuseaCore.captions(track.bvid, track.cid) else MuseaCore.catalog { it.musicLyrics(track.key) }
+                if (bili) {
+                    Lyrics(data.lines, if (data.needsLogin) "登录后查看字幕" else "此分 P 暂无字幕", data.needsLogin,
+                        label = if (data.language.isBlank() || data.language.startsWith("ai-")) "AI 字幕" else "CC 字幕")
+                } else {
+                    Lyrics(data.lines, "当前版本暂无同步歌词", label = "")
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Lyrics(message = e.userText(), failed = true)
+                Lyrics(message = e.userText(), failed = true, label = if (bili) "字幕" else "歌词")
             }
         }
         value
@@ -119,16 +126,51 @@ internal fun TimedLines(lyrics: Lyrics, active: Int, action: () -> Unit) {
                     if (active == i) 1f else 0f, tween(if (prefs.reduceMotion) 0 else 280),
                     label = "lyricEmphasis",
                 )
-                Text(line.text, style = style, modifier = Modifier.padding(vertical = 10.dp)
+                Text(if (prefs.translations && !line.translation.isNullOrBlank()) line.text + "\n" + line.translation else line.text, style = style, modifier = Modifier.padding(vertical = 10.dp)
                     .graphicsLayer {
                         transformOrigin = TransformOrigin(0f, 0.5f)
                         scaleX = 1f + emphasis * 0.07f
                         scaleY = scaleX
                         alpha = 0.43f + emphasis * 0.57f
                     }
-                    .plainClickable { engine.seekTo(line.ms - (prefs.lyricOffset * 1000).toLong()) })
+                    .plainClickable { engine.seekTo(line.ms + (prefs.lyricOffset * 1000).toLong()) })
             }
         }
+    }
+}
+
+/** MV 的原声和画面由同一个主播放器解码，收起播放页只释放画面输出。 */
+@Composable
+internal fun EmbeddedVideo(trackKey: String) {
+    val player = LocalEngine.current.sessionPlayer
+    val context = LocalContext.current
+    val view = remember(trackKey) { TextureView(context) }
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var ratio by remember(trackKey) { mutableFloatStateOf(16f / 9) }
+    DisposableEffect(view, lifecycle, player) {
+        val listener = object : Player.Listener {
+            override fun onVideoSizeChanged(size: androidx.media3.common.VideoSize) {
+                if (size.width > 0 && size.height > 0) ratio = size.width * size.pixelWidthHeightRatio / size.height
+            }
+        }
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_START -> player.setVideoTextureView(view)
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> player.clearVideoTextureView(view)
+                else -> Unit
+            }
+        }
+        listener.onVideoSizeChanged(player.videoSize)
+        player.addListener(listener)
+        lifecycle.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.lifecycle.removeObserver(observer)
+            player.removeListener(listener)
+            player.clearVideoTextureView(view)
+        }
+    }
+    Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center) {
+        AndroidView(factory = { view }, modifier = Modifier.aspectRatio(ratio))
     }
 }
 

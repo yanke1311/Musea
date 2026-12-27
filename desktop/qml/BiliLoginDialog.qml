@@ -5,17 +5,23 @@ import QtQuick.Layouts
 MuseaDialog {
     id: login
     required property QtObject controller
-    readonly property bool signedIn: controller.accountName.length > 0
+    property string provider: "bilibili"
+    readonly property string platformName: provider === "qqmusic" ? "QQ 音乐" : provider === "netease" ? "网易云音乐" : "哔哩哔哩"
+    readonly property bool signedIn: provider === "bilibili" && controller.accountName.length > 0
+    function openFor(id) {
+        provider = id
+        present()
+    }
     readonly property bool canRefresh: !signedIn && ["idle", "waiting", "scanned", "expired", "error"].includes(controller.loginState)
     Theme { id: theme }
-    title: "B 站账号"
+    title: platformName + "账号"
     symbol: "account"
     preferredWidth: 368
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
     primaryText: canRefresh ? "刷新二维码" : ""
     secondaryText: "关闭"
-    onSubmitted: controller.beginLogin()
-    onOpened: if (!controller.accountName && controller.loginState === "idle") controller.beginLogin()
+    onSubmitted: controller.beginLogin(login.provider)
+    onOpened: if (!signedIn && controller.loginState !== "restoring") controller.beginLogin(login.provider)
     onClosed: controller.cancelLogin()
 
     Timer {
@@ -27,11 +33,12 @@ MuseaDialog {
     Connections {
         target: login.controller
         function onAccountChanged() {
-            if (login.visible && login.controller.accountName) login.close()
+            if (login.visible && login.signedIn) login.close()
         }
         function onLoginChanged() {
-            if (login.visible && !login.controller.accountName && login.controller.loginState === "idle")
-                login.controller.beginLogin()
+            if (login.visible && login.controller.loginState === "done") { login.close(); return }
+            if (login.visible && !login.signedIn && login.controller.loginState === "idle")
+                login.controller.beginLogin(login.provider)
         }
     }
     contentItem: ColumnLayout {
@@ -53,7 +60,7 @@ MuseaDialog {
                 fillMode: Image.PreserveAspectFit
                 cache: false
                 smooth: false
-                Accessible.name: "哔哩哔哩登录二维码"
+                Accessible.name: login.platformName + "登录二维码"
             }
             BusyIndicator {
                 anchors.centerIn: parent
@@ -77,9 +84,9 @@ MuseaDialog {
             wrapMode: Text.Wrap
             color: login.controller.loginError ? theme.dangerInk : theme.text2
             text: login.controller.loginError || (login.signedIn ? "当前账号 · " + login.controller.accountName
-                : ({restoring: "正在恢复登录…", generating: "正在获取二维码…", waiting: "用哔哩哔哩 App 扫码并确认登录",
+                : ({restoring: "正在恢复登录…", generating: "正在获取二维码…", waiting: "用" + login.platformName + " App 扫码并确认登录",
                     scanned: "已扫码，请在手机上确认", committing: "正在验证账号…", expired: "二维码已过期"})[login.controller.loginState]
-                    || "扫码登录后可读取账号有权查看的字幕。")
+                    || "请在手机上确认登录。")
         }
         MuseaButton {
             Layout.alignment: Qt.AlignLeft

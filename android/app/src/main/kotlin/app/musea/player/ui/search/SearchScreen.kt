@@ -45,7 +45,9 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import app.musea.player.core.MuseaCore
 import app.musea.player.core.Settings
 import app.musea.player.core.Video
-import app.musea.player.core.toVideo
+import app.musea.player.ui.components.CatalogRow
+import app.musea.player.ui.components.SourceTabs
+import app.musea.player.ui.components.LoadingRows
 import app.musea.player.ui.LocalActions
 import app.musea.player.ui.LocalPlayerState
 import app.musea.player.ui.Sheet
@@ -68,7 +70,8 @@ import kotlinx.coroutines.launch
 
 data class SearchUi(
     val query: String = "",
-    val results: List<Video> = emptyList(),
+    val source: String = "",
+    val results: List<musea.core.SearchItem> = emptyList(),
     val loading: Boolean = false,
     /** 已经提交过搜索：显示结果而不是历史和推荐。 */
     val nextPage: Int = 0,
@@ -85,6 +88,19 @@ class SearchViewModel : ViewModel() {
 
     private var request: kotlinx.coroutines.Job? = null
 
+    private var sources = emptyList<String>()
+    fun sourcesChanged(ids: List<String>) {
+        if (ids == sources) return
+        sources = ids
+        if (_ui.value.source !in ids) _ui.update { it.copy(source = "") }
+        if (ids.isEmpty()) clear() else if (_ui.value.searched) submit(_ui.value.query)
+    }
+
+    fun source(id: String) {
+        _ui.update { it.copy(source = id) }
+        if (_ui.value.searched) submit(_ui.value.query)
+    }
+
     fun submit(raw: String) {
         request?.cancel()
         val term = raw.trim()
@@ -100,12 +116,13 @@ class SearchViewModel : ViewModel() {
 
     private fun fetch(term: String, page: Int) {
         _ui.update { it.copy(loading = true, failed = false) }
+        val source = _ui.value.source
         request = viewModelScope.launch {
             try {
                 if (page == 1) Settings.rememberSearch(term)
-                val found = MuseaCore.search { it.searchVideos(term, page) }
+                val found = MuseaCore.catalog { it.searchSource(source, term, page) }
                 _ui.update { state ->
-                    state.copy(results = (state.results + found.items.map { it.toVideo() }).distinctBy { it.bvid },
+                    state.copy(results = (state.results + found.items).distinctBy { it.key },
                         loading = false, nextPage = if (found.hasMore) page + 1 else 0)
                 }
             } catch (e: Exception) {
@@ -126,49 +143,42 @@ class SearchViewModel : ViewModel() {
 fun SearchScreen(vm: SearchViewModel = viewModel()) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val history by vm.history.collectAsStateWithLifecycle()
+    val active by MuseaCore.active.collectAsStateWithLifecycle()
     val home: app.musea.player.ui.home.HomeViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
     val recommendations by home.ui.collectAsStateWithLifecycle()
-    val suggestions = recommendations.artists.take(3).map { it.name }
-    val casual = recommendations.picks
-    val actions = LocalActions.current
-    val player = LocalPlayerState.current
+    val suggestions = recommendations.artists.filter { it.provider in active && (ui.source.isBlank() || it.provider == ui.source) }.take(4).map { it.title }
+    val casual = (recommendations.daily + recommendations.picks).filter { it.provider in active && (ui.source.isBlank() || it.provider == ui.source) }.take(8)
+    val includeBili = "bilibili" in active && (ui.source.isBlank() || ui.source == "bilibili")
     var text by remember(ui.query) { mutableStateOf(ui.query) }
 
     Column(Modifier.fillMaxSize()) {
         SearchBox(
+            placeholder = if (includeBili) "歌名、歌手、UP 主或 BV 号" else "搜索歌曲或歌手",
             value = text,
             onValueChange = { text = it },
             onSubmit = { vm.submit(text) },
             onClear = { text = ""; vm.clear() },
             modifier = Modifier.padding(top = 8.dp, start = 20.dp, end = 20.dp),
         )
+        SourceTabs(active, ui.source, "全部", vm::source)
         LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp),
         ) {
             if (ui.searched) {
                 if (ui.loading && ui.results.isEmpty()) {
-                    item { Text("搜索中…", style = textStyle(13, 400, color = Ink.Sub), modifier = Modifier.padding(20.dp)) }
+                    item { LoadingRows(8) }
                 } else if (ui.failed && ui.results.isEmpty()) {
                     item {
                         StateCard(MuseaIcons.Repeat, "搜索失败", "请检查网络连接后重试。", "重新搜索", { vm.submit(ui.query) })
                     }
                 } else if (ui.results.isEmpty()) {
                     item {
-                        StateCard(MuseaIcons.Search, "没有匹配的结果", "试试其他关键词或 BV 号。", "清空搜索", vm::clear)
+                        StateCard(MuseaIcons.Search, "没有匹配的结果", if (includeBili) "试试其他关键词或 BV 号。" else "试试其他歌名或歌手。", "清空搜索", vm::clear)
                     }
                 } else {
-                    items(ui.results.size, key = { ui.results[it].bvid }) { index ->
-                        val video = ui.results[index]
-                        VideoRow(
-                            cover = video.cover,
-                            title = video.title,
-                            subtitle = video.upLine,
-                            onClick = { actions.play(video) },
-                            active = player.now.track?.bvid == video.bvid,
-                            modifier = Modifier.padding(horizontal = 20.dp),
-                            trailing = { MoreButton { actions.openSheet(Sheet.Parts(video.bvid)) } },
-                        )
+                    items(ui.results.size, key = { ui.results[it].key }) { index ->
+                        CatalogRow(ui.results[index])
                     }
                     if (ui.nextPage > 0) item {
                         Text(if (ui.loading) "正在加载…" else if (ui.failed) "重试" else "加载更多",
@@ -208,17 +218,8 @@ fun SearchScreen(vm: SearchViewModel = viewModel()) {
                             modifier = Modifier.padding(start = 20.dp, top = 22.dp, bottom = 12.dp),
                         )
                     }
-                    items(casual.size, key = { "casual:${casual[it].bvid}" }) { index ->
-                        val video = casual[index]
-                        VideoRow(
-                            cover = video.cover,
-                            title = video.title,
-                            subtitle = video.upLine,
-                            onClick = { actions.play(video) },
-                            active = player.now.track?.bvid == video.bvid,
-                            modifier = Modifier.padding(horizontal = 20.dp),
-                            trailing = { MoreButton { actions.openSheet(Sheet.Parts(video.bvid)) } },
-                        )
+                    items(casual.size, key = { "casual:" + casual[it].key }) { index ->
+                        CatalogRow(casual[index])
                     }
                 }
             }
@@ -227,7 +228,7 @@ fun SearchScreen(vm: SearchViewModel = viewModel()) {
 }
 
 @Composable
-private fun SearchBox(value: String, onValueChange: (String) -> Unit, onSubmit: () -> Unit, onClear: () -> Unit, modifier: Modifier = Modifier) {
+private fun SearchBox(placeholder: String, value: String, onValueChange: (String) -> Unit, onSubmit: () -> Unit, onClear: () -> Unit, modifier: Modifier = Modifier) {
     val palette = LocalPalette.current
     Row(
         modifier
@@ -240,7 +241,7 @@ private fun SearchBox(value: String, onValueChange: (String) -> Unit, onSubmit: 
     ) {
         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
             if (value.isEmpty()) {
-                Text("歌名、UP 主、BV 号或视频链接", style = textStyle(14, 400, color = Ink.Text.copy(alpha = 0.4f)), maxLines = 1)
+                Text(placeholder, style = textStyle(14, 400, color = Ink.Text.copy(alpha = 0.4f)), maxLines = 1)
             }
             BasicTextField(
                 value = value,

@@ -2,6 +2,7 @@
 //! JSON 解析为纯函数，可用固定样本测试；网络层单独封装，便于脱离真实站点回归。
 
 use crate::error::Error;
+pub use crate::provider::AudioTrack;
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use std::time::Duration;
@@ -46,16 +47,6 @@ struct Page {
     cid: u64,
     part: String,
     duration: Option<u32>,
-}
-
-/// 同一音轨（同一媒体资源）的候选地址，按优先级排序。
-/// 断流续传只能在同一分组内进行：不同音轨即使码率相同也可能是不同的字节流。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AudioTrack {
-    pub id: Option<u64>,
-    pub bandwidth: u64,
-    pub codecs: Option<String>,
-    pub urls: Vec<Url>,
 }
 
 #[derive(Deserialize)]
@@ -233,6 +224,8 @@ where
 
 /// 播放地址接口的路径与请求参数：正常加载与自动恢复刷新共用同一份定义。
 pub const PLAY_URL_PATH: &str = "/x/player/playurl";
+/// 视频搜索接口路径（搜索 Worker 负责先访问主站完成风控预热）。
+pub const SEARCH_PATH: &str = "/x/web-interface/search/type";
 
 pub fn play_url_params(bvid: &str, cid: u64) -> [(&'static str, String); 3] {
     [("bvid", bvid.to_owned()), ("cid", cid.to_string()), ("fnval", "16".to_owned())]

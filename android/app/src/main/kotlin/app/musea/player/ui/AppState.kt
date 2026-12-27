@@ -20,6 +20,8 @@ sealed interface Sheet {
     data object Update : Sheet
     data class Comments(val bvid: String) : Sheet
     data object Login : Sheet
+    data class PlatformLogin(val provider: String) : Sheet
+    data class Videos(val key: String, val query: String) : Sheet
     data class Parts(val bvid: String) : Sheet
 }
 

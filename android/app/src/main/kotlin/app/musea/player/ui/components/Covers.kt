@@ -5,7 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,13 +55,19 @@ fun Cover(
             )
         }
     }
-    AsyncImage(
-        model = url?.takeIf { it.isNotBlank() },
-        contentDescription = null,
-        contentScale = scale,
-        alignment = alignment,
-        modifier = base.clip(shape).background(Ink.HeroPlaceholder),
-    )
+    var loading by remember(url) { mutableStateOf(!url.isNullOrBlank()) }
+    Box(base.clip(shape)) {
+        AsyncImage(
+            model = url?.takeIf { it.isNotBlank() },
+            onSuccess = { loading = false },
+            onError = { loading = false },
+            contentDescription = null,
+            contentScale = scale,
+            alignment = alignment,
+            modifier = Modifier.matchParentSize().background(if (loading) Color.Transparent else Ink.HeroPlaceholder),
+        )
+        if (loading) Skeleton(Modifier.matchParentSize(), 0.dp)
+    }
 }
 
 /** 艺人头像：首字 + 按名字哈希取的渐变底色，和桌面端同一套规则。 */

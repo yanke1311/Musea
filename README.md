@@ -27,7 +27,9 @@ Get an installer or archive from [Releases](https://github.com/yanke1311/Musea/r
 | macOS Apple Silicon | `Musea-<version>-macos-arm64.dmg` |
 | macOS Intel | `Musea-<version>-macos-x64.dmg` |
 
-The features below describe the current source, not necessarily the downloadable release. `v0.1.1` does not include favorites, and only its Windows x64 build has **Settings → Check for Updates** (`设置 → 检查更新`). The current source provides that option on all three platforms and opens the release page for manual download. You can browse featured music without signing in.
+The features below describe the current source, not necessarily the downloadable release. `v0.1.1` does not include favorites, and only its Windows x64 build has **Settings → Check for Updates** (`设置 → 检查更新`). The current source provides that option on all three platforms and opens the release page for manual download. Online sources only appear after sign-in and while enabled. Desktop builds support QR sign-in for Bilibili, QQ Music and NetEase Cloud Music. The latter two use unofficial APIs for search, daily recommendations, playlists and charts. The desktop player requests standard-quality audio and supports authorized MP4 videos from both platforms. Related videos play as separate queue entries with their own audio and timeline. Availability depends on platform permissions. macOS and Windows store each session separately in the system credential store. Disabling a source keeps the session, signing out removes it. Linux sessions last until exit.
+
+**Database upgrade.** Opening a v1–v3 library creates a consistent backup beside `musea.db` before the transaction migrates it to v4. To return to an older build, close Musea and restore that backup in a separate data directory. Keep the newer database and its sidecar files together. New changes made after migration are absent from the backup.
 
 ### Upgrade and rollback
 
@@ -39,7 +41,7 @@ The features below describe the current source, not necessarily the downloadable
 
 | Feature | Details |
 |---|---|
-| Discovery | Featured music, selected artists, music creators, and listening notes. Featured selections remain available if recommendations fail. |
+| Discovery | Music videos and creators from active sources, with configurable curated fallback and listening notes. |
 | Search | Find Bilibili videos by song, artist, or uploader, with pages of results. |
 | Link import | Paste a BV ID or a full video link, with the option to import a specific part. |
 | Playback | Play, pause, seek, move between tracks, change volume and play order. The queue, position, and volume are restored after restart. |
@@ -47,7 +49,7 @@ The features below describe the current source, not necessarily the downloadable
 | Playlists and favorites | Local SQLite playlists. Add favorites from the player, queue, or home recommendations, or play all favorites. |
 | Comments | Browse comments and replies in the player. Sign in by QR code when required. |
 | Subtitles | Read existing Bilibili AI or closed captions. Sign in for restricted subtitles. |
-| Lyrics | Show always-on-top desktop lyrics, or look for synced lyrics from LRCLIB by title, artist, and duration. |
+| Lyrics | The player and always-on-top desktop window share synchronized lyrics from QQ Music or NetEase Cloud Music by track ID, including translations when timestamps match. Bilibili uses its own subtitles. |
 | Sign-in | Sign in to Bilibili by QR code. macOS and Windows restore the session from the system credential store. |
 | Interface | Redesigned three-column layout, immersive playback, customizable theme colors, immersive title bars on Windows and Linux, and reduced motion. |
 

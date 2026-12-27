@@ -15,6 +15,8 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import app.musea.player.core.Episode
 import app.musea.player.core.MuseaCore
+import app.musea.player.core.key
+import app.musea.player.core.toTrack
 import app.musea.player.core.next
 import app.musea.player.core.QueueEntry
 import app.musea.player.core.TrackInfo
@@ -50,7 +52,7 @@ data class NowPlaying(
 
 internal fun NowPlaying.updated(playback: Playback): NowPlaying {
     val raw = playback.track?.toInfo()
-    val same = raw != null && track?.bvid == raw.bvid && track.cid == raw.cid
+    val same = raw != null && track?.key == raw.key
     return NowPlaying(
         state = playback.state,
         session = playback.session,
@@ -142,6 +144,14 @@ class PlaybackEngine private constructor(private val app: Application) {
     // ---------- 对外命令 ----------
 
     /** 把输入（BV 号或视频链接）入队并从第一项开始播。 */
+    fun playTracks(rows: List<musea.core.SearchItem>) = playAndOpen { lib ->
+        lib.playTracks(rows.map { it.toTrack() })
+    }
+
+    fun appendTrack(row: musea.core.SearchItem) = launch {
+        publishQueue(MuseaCore.library { it.enqueueCatalog(row.toTrack()) })
+    }
+
     fun playVideo(input: String) = playAndOpen { it.playVideo(input) }
 
     val opened = kotlinx.coroutines.flow.MutableSharedFlow<Long>(extraBufferCapacity = 1)
@@ -154,6 +164,23 @@ class PlaybackEngine private constructor(private val app: Application) {
         result.playback.entryId?.let { opened.emit(it) }
     }
 
+    fun playRecent(key: String) = playAndOpen { it.playRecent(key) }
+
+    fun enableProvider(id: String, enabled: Boolean) = launch {
+        val playing = session
+        val position = audioPosition()
+        MuseaCore.library {
+            if (!enabled && playing != 0L && current?.provider == id && readyReported) it.setProgress(playing, position)
+            it.setProviderEnabled(id, enabled)
+        }
+        if (enabled) MuseaCore.restoreAccount(id) else MuseaCore.syncSources()
+    }
+
+    fun setCuratedMode(mode: String) = launch {
+        MuseaCore.library { it.setCuratedMode(mode) }
+        MuseaCore.curatedMode.value = mode
+    }
+
     fun playEntry(entryId: Long) = command { it.play(entryId) }
 
     fun next() = command { it.next() }
@@ -162,8 +189,8 @@ class PlaybackEngine private constructor(private val app: Application) {
 
     fun retry() = command { it.retry() }
 
-    fun playFavorites(all: Boolean, bvid: String = "", cid: Long = 0) = playAndOpen {
-        if (all) it.playAllFavorites() else it.playFavorite(bvid, cid)
+    fun playFavorites(all: Boolean, key: String = "", source: String = "") = playAndOpen {
+        if (all) it.playFavoritesFrom(source) else it.playFavorite(key)
     }
 
     fun appendAll(bvid: String) = launch {
@@ -194,13 +221,17 @@ class PlaybackEngine private constructor(private val app: Application) {
 
     fun cyclePlayOrder() = setPlayOrder(state.value.playOrder.next)
 
+    fun refreshLiked(key: String, liked: Boolean) {
+        MuseaCore.favoriteChanged(key, liked)
+        if (current?.key == key) state.value = state.value.copy(now = state.value.now.copy(favorite = liked))
+    }
+
     fun toggleFavorite() {
         val track = current ?: return
         val target = state.value.now.favorite
         launch {
-            MuseaCore.library { if (target) it.removeFavorite(track.bvid, track.cid) else it.addFavorite(track) }
-            if (current?.bvid == track.bvid && current?.cid == track.cid)
-                state.value = state.value.copy(now = state.value.now.copy(favorite = !target))
+            MuseaCore.library { if (target) it.removeFavorite(track.key) else it.addFavorite(track) }
+            refreshLiked(track.key, !target)
         }
     }
 
@@ -257,7 +288,8 @@ class PlaybackEngine private constructor(private val app: Application) {
     private fun launch(block: suspend () -> Unit) = mainScope.launch {
         runCatching { block() }.onFailure { error ->
             if (error is kotlinx.coroutines.CancellationException) throw error
-            Log.e(TAG, "core command failed", error)
+            if (error is musea.core.MuseaException.LoginExpired) MuseaCore.syncSources()
+            Log.e(TAG, "core command failed: ${error.javaClass.simpleName}")
             val text = (error as? Exception)?.userText() ?: error.message ?: error.javaClass.simpleName
             state.value = state.value.copy(message = text, messageTick = state.value.messageTick + 1)
         }
@@ -312,7 +344,7 @@ class PlaybackEngine private constructor(private val app: Application) {
 
         override fun onPlayerError(error: PlaybackException) {
             val s = session
-            Log.e(TAG, "player error ${error.errorCodeName}", error)
+            Log.e(TAG, "player error ${error.errorCodeName}")
             if (s != 0L) report(s) { it.reportFailed(s, error.errorCodeName) }
         }
     }
@@ -320,7 +352,12 @@ class PlaybackEngine private constructor(private val app: Application) {
     init {
         check(Looper.myLooper() == Looper.getMainLooper()) { "PlaybackEngine 必须在主线程创建" }
         player.addListener(listener)
-        restore()
+        mainScope.launch {
+            MuseaCore.active.collect { active ->
+                if ("bilibili" !in active) episodes.evictAll()
+                restore()
+            }
+        }
     }
 
     fun restore() = launch {
@@ -356,7 +393,7 @@ class PlaybackEngine private constructor(private val app: Application) {
             messageTick = if (playback.state == PlayState.FAILED) state.value.messageTick + 1 else state.value.messageTick,
         )
         val info = now.track
-        if (info != null && (before.track?.bvid != info.bvid || before.track.cid != info.cid)) {
+        if (info != null && before.track?.key != info.key) {
             refreshFavorite(info)
             refreshPartPosition(info)
         }
@@ -398,16 +435,17 @@ class PlaybackEngine private constructor(private val app: Application) {
     }
 
     private fun refreshFavorite(info: TrackInfo) = launch {
-        val favorite = MuseaCore.library { it.isFavorite(info.bvid, info.cid) }
-        if (state.value.now.track?.let { it.cid == info.cid && it.bvid == info.bvid } == true) {
+        val favorite = MuseaCore.library { it.isFavorite(info.key) }
+        if (state.value.now.track?.key == info.key) {
             state.value = state.value.copy(now = state.value.now.copy(favorite = favorite))
         }
     }
 
     private fun refreshPartPosition(info: TrackInfo) = launch {
+        if (info.bvid.isEmpty()) return@launch
         val episode = runCatching { episode(info.bvid) }.getOrNull() ?: return@launch
         val index = episode.parts.indexOfFirst { it.cid == info.cid }
-        if (state.value.now.track?.let { it.cid == info.cid && it.bvid == info.bvid } == true) {
+        if (state.value.now.track?.key == info.key) {
             state.value = state.value.copy(
                 now = state.value.now.copy(
                     track = if (episode.multiple && index >= 0) state.value.now.track?.copy(

@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
 
 mod online_picks;
+pub(crate) use online_picks::is_performance;
 
 #[derive(Deserialize)]
 struct Envelope {
@@ -101,6 +102,73 @@ fn into_item(row: Video) -> Item {
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct LiveQuery {
+    pub songs: Vec<LiveSeed>,
+    pub round: usize,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LiveSeed {
+    pub artist: String,
+    pub title: String,
+}
+
+impl LiveQuery {
+    pub(crate) fn parse(key: &str) -> Result<Self, Error> {
+        let mut query: Self = serde_json::from_str(key).map_err(|_| Error::InvalidInput)?;
+        query.songs.retain(|s| !s.artist.trim().is_empty() && s.artist.chars().count() <= 70);
+        query.songs.truncate(6);
+        Ok(query)
+    }
+}
+
+pub(crate) async fn live_for_artists(key: &str) -> Result<Vec<Item>, Error> {
+    let query = LiveQuery::parse(key)?;
+    if online_picks::search_paused() { return Err(Error::Network("B 站现场搜索暂不可用".into())); }
+    let client = crate::search::client()?;
+    let mut ready = false;
+    let mut groups = Vec::new();
+    // 新的搜索词总从第一页开始。先找日推曲目的现场版本，再补歌手其他现场。
+    let mut searches = Vec::new();
+    for seed in &query.songs {
+        let song = seed.title.split(['(', '（', '【']).next().unwrap_or_default().trim();
+        if !song.is_empty() {
+            searches.push((format!("{} {} 现场", seed.artist, song), seed.artist.as_str()));
+        }
+    }
+    for seed in &query.songs {
+        searches.push((format!("{} 演唱会 live", seed.artist), seed.artist.as_str()));
+    }
+    let topics = ["乐队 音乐节", "华语演唱会", "粤语 演唱会", "爵士 音乐会", "日语 live", "民谣 现场"];
+    for i in 0..topics.len() {
+        searches.push((topics[(query.round % topics.len() + i) % topics.len()].into(), ""));
+    }
+    let mut seen = HashSet::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+    for (keyword, artist) in searches.into_iter().take(6) {
+        if online_picks::search_paused() { break; }
+        let keyword: String = keyword.chars().take(100).collect();
+        let search = crate::search::fetch(&client, &mut ready, &keyword, 1);
+        let Ok(result) = tokio::time::timeout_at(deadline, search).await else { break };
+        if online_picks::back_off(&result) { break; }
+        if let Ok(page) = result {
+            let rows = page.items.into_iter()
+                .filter(|r| !r.cover.is_empty() && online_picks::is_performance(&r.title, artist) && seen.insert(r.bvid.clone()))
+                .take(6).collect::<Vec<_>>();
+            groups.push(rows.into_iter());
+        }
+        if seen.len() >= 24 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    }
+    if groups.is_empty() { return Err(Error::Network("B 站现场搜索暂不可用".into())); }
+    let mut rows = Vec::new();
+    for _ in 0..6 {
+        rows.extend(groups.iter_mut().filter_map(Iterator::next));
+    }
+    Ok(rows)
+}
+
 async fn refresh_picks(client: &Client, cookie: Option<&HeaderValue>) -> Result<Vec<Item>, Error> {
     static REFRESHES: AtomicUsize = AtomicUsize::new(0);
     let round = REFRESHES.fetch_add(1, Ordering::Relaxed);
@@ -135,7 +203,7 @@ async fn refresh_bilibili(client: &Client, cookie: Option<&HeaderValue>, round: 
     let days = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() / 86_400;
     let offset = (days as usize).wrapping_add(round.wrapping_mul(4)) % days_seeds.len();
     days_seeds.rotate_left(offset);
-    let cookie = cookie.map(|value| value.clone());
+    let cookie = cookie.cloned();
     let mut pending = JoinSet::new();
     let bundled: HashSet<_> = catalog.iter().map(|row| row.bvid.clone()).collect();
     for (position, (mid, seed)) in days_seeds.into_iter().take(4).enumerate() {
@@ -436,7 +504,7 @@ mod tests {
         let client = crate::search::client().unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         // 对比实验：ranking 无 cookie vs 登录态注入
-        let cookie = crate::bili::credentials::load()
+        let cookie = crate::credentials::load("bilibili")
             .ok()
             .flatten()
             .and_then(|saved| crate::bili::session_header(&saved));

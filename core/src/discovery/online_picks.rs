@@ -2,7 +2,7 @@ use super::with_cookie;
 use crate::{search, source};
 use reqwest::{
     Client,
-    header::{HeaderValue, RANGE, REFERER},
+    header::{HeaderValue, REFERER},
 };
 use serde::Deserialize;
 use std::{
@@ -208,11 +208,27 @@ async fn themed_playlist(client: &Client, round: usize) -> Vec<Song> {
     songs(client, "/api/v6/playlist/detail", "id", id).await
 }
 
+// 同一个搜索接口也用于后台发现。站点拒绝时一起暂停自动请求，用户主动搜索不受影响。
+static RETRY_AFTER: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+pub(super) fn search_paused() -> bool {
+    RETRY_AFTER.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t > std::time::Instant::now())
+}
+
+pub(super) fn back_off(result: &Result<search::Page, crate::error::Error>) -> bool {
+    if matches!(result, Err(crate::error::Error::Platform(412 | 429 | 403 | -352, _))) {
+        *RETRY_AFTER.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now() + Duration::from_secs(120));
+        return true;
+    }
+    false
+}
+
 pub(super) async fn discover(
     client: &Client,
     cookie: Option<&HeaderValue>,
     round: usize,
 ) -> Vec<search::Item> {
+    if search_paused() { return Vec::new(); }
     let Ok(public_client) = Client::builder()
         .user_agent("Mozilla/5.0")
         .redirect(reqwest::redirect::Policy::none())
@@ -226,22 +242,21 @@ pub(super) async fn discover(
         .as_secs()
         / 86400) as usize;
     let rotation = day.wrapping_add(round);
-    let (playlist, similar, themed, deezer, qq, kugou) = tokio::join!(
-        songs(
-            &public_client,
-            "/api/v6/playlist/detail",
-            "id",
-            PLAYLISTS[rotation % 3]
-        ),
-        songs(
-            &public_client,
-            "/api/v1/discovery/simiSong",
-            "songid",
-            SIMILAR_SEEDS[rotation % 4]
-        ),
-        themed_playlist(&public_client, rotation),
+    // 公开榜单仅用于选曲。未启用或未登录的平台不发请求，也不使用其私人数据。
+    let sources = crate::provider::ProviderRegistry::builtin();
+    let netease = sources.status_of(crate::provider::ids::NETEASE).usable(crate::provider::Capability::Recommendation);
+    let qq = sources.status_of(crate::provider::ids::QQMUSIC).usable(crate::provider::Capability::Recommendation);
+    let ((playlist, similar, themed), deezer, qq, kugou) = tokio::join!(
+        async {
+            if !netease { return Default::default(); }
+            tokio::join!(
+                songs(&public_client, "/api/v6/playlist/detail", "id", PLAYLISTS[rotation % 3]),
+                songs(&public_client, "/api/v1/discovery/simiSong", "songid", SIMILAR_SEEDS[rotation % 4]),
+                themed_playlist(&public_client, rotation),
+            )
+        },
         deezer_chart(&public_client),
-        qq_chart(&public_client, rotation),
+        async { if qq { qq_chart(&public_client, rotation).await } else { vec![] } },
         kugou_chart(&public_client),
     );
     let mut keys = HashSet::new();
@@ -322,7 +337,7 @@ impl Song {
         )
     }
 
-    fn matches(&self, title: &str, seconds: u64) -> bool {
+    fn live_match(&self, title: &str, seconds: u64) -> bool {
         let candidate = title.to_lowercase();
         let expected = self.title.to_lowercase();
         let name = expected
@@ -350,7 +365,7 @@ impl Song {
         !name.is_empty()
             && title_matches
             && version_ok
-            && is_live(&candidate) == is_live(&expected)
+            && is_live(&candidate)
             && is_cover(&candidate) == is_cover(&expected)
             && ![
                 "鼓谱", "简谱", "教程", "试听", "片段", "合辑", "合集", "reaction", "8d",
@@ -361,8 +376,15 @@ impl Song {
                 .artists
                 .iter()
                 .all(|artist| normalized(title).contains(&normalized(&artist.name)))
-            && self.duration.abs_diff(seconds.saturating_mul(1000)) <= 3000
+            && (60..=1800).contains(&seconds)
     }
+}
+
+pub(crate) fn is_performance(title: &str, artist: &str) -> bool {
+    let text = title.to_lowercase();
+    normalized(title).contains(&normalized(artist))
+        && ["现场", "live", "演唱会", "音乐节", "巡演", "不插电"].iter().any(|m| text.contains(m))
+        && !["教程", "reaction", "伴奏", "翻唱", "盘点", "合集", "混剪", "剪辑", "宣传片", "预告", "花絮", "彩排", "trailer", "teaser"].iter().any(|m| text.contains(m))
 }
 
 async fn match_song(
@@ -372,15 +394,16 @@ async fn match_song(
     song: &Song,
 ) -> Option<search::Item> {
     let mut initialized = true;
-    let keyword = format!("{} {}", song.title, song.artists[0].name);
-    let page = search::fetch(search_client, &mut initialized, &keyword, 1)
-        .await
-        .ok()?;
+    let keyword = format!("{} {} 现场", song.artists[0].name, song.title);
+    if search_paused() { return None; }
+    let result = search::fetch(search_client, &mut initialized, &keyword, 1).await;
+    back_off(&result);
+    let page = result.ok()?;
     let matching = page.items.into_iter().filter(|item| {
         let seconds = item.duration.split(':').try_fold(0_u64, |total, field| {
-            Some(total.checked_mul(60)?.checked_add(field.parse().ok()?)?)
+            total.checked_mul(60)?.checked_add(field.parse().ok()?)
         });
-        !item.cover.is_empty() && seconds.is_some_and(|seconds| song.matches(&item.title, seconds))
+        !item.cover.is_empty() && seconds.is_some_and(|seconds| song.live_match(&item.title, seconds))
     });
     for mut item in matching.take(3) {
         let verified = tokio::time::timeout(
@@ -435,51 +458,12 @@ async fn verify_video(
     let (meta, parts) = source::parse_view(&view).ok()?;
     let part = parts.first()?;
     if song.is_some_and(|song| {
-        parts.len() != 1 || !song.matches(&meta.title, u64::from(part.duration_secs))
+        parts.len() != 1 || !song.live_match(&meta.title, u64::from(part.duration_secs))
     }) {
         return None;
     }
-    let play = with_cookie(
-        client
-            .get(format!("{}/x/player/playurl", source::API))
-            .header(REFERER, source::REFERER)
-            .query(&[
-                ("bvid", bvid),
-                ("cid", &part.cid.to_string()),
-                ("fnval", "16"),
-            ]),
-        cookie,
-    )
-    .send()
-    .await
-    .ok()?
-    .error_for_status()
-    .ok()?
-    .text()
-    .await
-    .ok()?;
-    for track in source::parse_audio(&play).ok()?.into_iter().take(2) {
-        let Ok(mut response) = client
-            .get(track.urls[0].clone())
-            .header(REFERER, source::REFERER)
-            .header(RANGE, "bytes=0-255")
-            .send()
-            .await
-        else {
-            continue;
-        };
-        if response.status() == reqwest::StatusCode::PARTIAL_CONTENT
-            && response
-                .chunk()
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|chunk| !chunk.is_empty())
-        {
-            return Some(());
-        }
-    }
-    None
+    // 发现页只校验视频元数据，播放权限与音轨由用户选中后解析。
+    Some(())
 }
 
 #[cfg(test)]
@@ -493,8 +477,8 @@ mod tests {
         )
         .unwrap();
         let song = Song::from(chart.data.into_iter().next().unwrap());
-        assert!(song.matches("The Band - Example (Live)", 206));
-        assert!(!song.matches("The Band - Example", 206));
+        assert!(song.live_match("The Band - Example (Live)", 206));
+        assert!(!song.live_match("The Band - Example", 206));
     }
 
     #[test]
@@ -506,11 +490,19 @@ mod tests {
             }],
             duration: 205_622,
         };
-        assert!(song.matches("薛之谦《一壶沸水》现场", 206));
-        assert!(!song.matches("薛之谦《一壶沸水》录音室版", 206));
-        assert!(!song.matches("薛之谦《一壶沸水》现场翻唱", 206));
-        assert!(!song.matches("其他歌手《一壶沸水》现场", 206));
-        assert!(!song.matches("薛之谦《一壶沸水》现场", 116));
+        assert!(song.live_match("薛之谦《一壶沸水》现场", 206));
+        assert!(!song.live_match("薛之谦《一壶沸水》录音室版", 206));
+        assert!(!song.live_match("薛之谦《一壶沸水》现场翻唱", 206));
+        assert!(!song.live_match("其他歌手《一壶沸水》现场", 206));
+        assert!(song.live_match("薛之谦《一壶沸水》现场", 116));
+        assert!(!song.live_match("薛之谦《一壶沸水》现场", 12));
+    }
+
+    #[test]
+    fn concert_promos_do_not_count_as_performances() {
+        assert!(!is_performance("夏日演唱会群星版宣传片", ""));
+        assert!(!is_performance("Live Tour Teaser", ""));
+        assert!(is_performance("演唱会现场版", ""));
     }
 
     #[test]
@@ -522,7 +514,7 @@ mod tests {
             }],
             duration: 282_188,
         };
-        assert!(song.matches("Tizzy T《99》", 283));
-        assert!(!song.matches("Tizzy T《1999》", 283));
+        assert!(song.live_match("Tizzy T 现场《99》", 283));
+        assert!(!song.live_match("Tizzy T 现场《1999》", 283));
     }
 }

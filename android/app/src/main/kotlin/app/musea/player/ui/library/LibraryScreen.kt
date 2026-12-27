@@ -66,6 +66,7 @@ import app.musea.player.core.userText
 
 data class LibraryUi(
     val favorites: List<TrackInfo> = emptyList(),
+    val recent: List<TrackInfo> = emptyList(),
     val playlists: List<PlaylistInfo> = emptyList(),
     val error: String? = null,
     val loaded: Boolean = false,
@@ -79,17 +80,17 @@ class LibraryViewModel : ViewModel() {
     fun select(tab: Int) = _ui.update { it.copy(tab = tab) }
 
     fun refresh() = updateLibrary {}
-    fun unfavorite(track: TrackInfo) = updateLibrary { it.removeFavorite(track.bvid, track.cid) }
+    fun unfavorite(track: TrackInfo) = updateLibrary { it.removeFavorite(track.key); MuseaCore.favoriteChanged(track.key, false) }
     fun save(name: String) = updateLibrary { it.savePlaylist(name.trim()) }
     fun delete(id: Long) = updateLibrary { it.deletePlaylist(id) }
 
     private fun updateLibrary(change: (musea.core.PlayerLibrary) -> Unit) = viewModelScope.launch {
         try {
-            val (favorites, playlists) = MuseaCore.library { library ->
+            val (favorites, playlists, recent) = MuseaCore.library { library ->
                 change(library)
-                library.favorites().map { it.toInfo() } to library.playlists().map { PlaylistInfo(it.id, it.name, it.count) }
+                Triple(library.favorites().map { it.toInfo() }, library.playlists().map { PlaylistInfo(it.id, it.name, it.count) }, library.recent().map { it.toInfo() })
             }
-            _ui.update { it.copy(favorites = favorites, playlists = playlists, loaded = true, error = null) }
+            _ui.update { it.copy(favorites = favorites, playlists = playlists, recent = recent, loaded = true, error = null) }
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             _ui.update { it.copy(error = e.userText()) }
@@ -105,30 +106,45 @@ fun LibraryScreen(vm: LibraryViewModel = viewModel()) {
     val player = LocalPlayerState.current
     var naming by remember { mutableStateOf(false) }
 
-    LaunchedEffect(player.now.favorite) { vm.refresh() }
+    val active by MuseaCore.active.collectAsStateWithLifecycle()
+    var filter by remember(active) { mutableStateOf("") }
+    val recent = ui.recent.filter { it.provider in active && (filter.isEmpty() || filter == it.provider) }
+    val favorites = ui.favorites.filter { it.provider in active && (filter.isEmpty() || filter == it.provider) }
+    LaunchedEffect(player.now.favorite, player.now.session, player.isPlaying, active) { vm.refresh() }
 
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().height(54.dp).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
             TabLabel("我喜欢的音乐", ui.tab == 0) { vm.select(0) }
             Spacer(Modifier.width(20.dp))
+            TabLabel("最近播放", ui.tab == 2) { vm.select(2) }
+            Spacer(Modifier.width(20.dp))
             TabLabel("本地歌单", ui.tab == 1) { vm.select(1) }
         }
+        if (ui.tab != 1) app.musea.player.ui.components.SourceTabs(active, filter, "全部") { filter = it }
         ui.error?.let { message ->
             Text("$message · 重新加载", modifier = Modifier.plainClickable { vm.refresh() }.padding(18.dp), color = Ink.Sub)
         }
         when (ui.tab) {
+            2 -> LazyColumn(Modifier.fillMaxSize()) {
+                if (recent.isEmpty()) item { StateCard(MuseaIcons.Repeat, "最近播放", "还没有播放记录", null, {}) }
+                items(recent.size, key = { recent[it].key }) { index ->
+                    val track = recent[index]
+                    TrackRow(track = track, active = player.now.track?.key == track.key,
+                        onClick = { engine.playRecent(track.key) }, modifier = Modifier.padding(horizontal = 20.dp), trailing = {})
+                }
+            }
             0 -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
-                if (ui.favorites.isEmpty()) {
+                if (favorites.isEmpty()) {
                     item { if (ui.loaded) StateCard(MuseaIcons.Heart, "还没有喜欢的音乐", "点按播放器的爱心，把喜欢的曲目留在本机。", null, {}) }
                 } else {
-                    item { PillButton("播放全部") { engine.playFavorites(all = true) } }
-                    items(ui.favorites.size, key = { "${ui.favorites[it].bvid}:${ui.favorites[it].cid}" }) { index ->
-                        val track = ui.favorites[index]
-                        val current = player.now.track?.let { it.bvid == track.bvid && it.cid == track.cid } == true
+                    item { PillButton("播放全部") { engine.playFavorites(all = true, source = filter) } }
+                    items(favorites.size, key = { favorites[it].key }) { index ->
+                        val track = favorites[index]
+                        val current = player.now.track?.key == track.key
                         TrackRow(
                             track = track,
                             active = current,
-                            onClick = { engine.playFavorites(all = false, bvid = track.bvid, cid = track.cid) },
+                            onClick = { engine.playFavorites(all = false, key = track.key) },
                             modifier = Modifier.padding(horizontal = 20.dp),
                             trailing = { GlyphBtn(MuseaIcons.HeartFilled, Ink.Heart, iconSize = 23.dp) { if (current && player.now.favorite) engine.toggleFavorite() else vm.unfavorite(track) } },
                         )

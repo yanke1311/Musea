@@ -12,7 +12,9 @@ cxx = "1"
 # 已作为 axum/reqwest 的间接依赖在编译；代理续传流需要 Stream trait。
 futures-core = "0.3"
 html-escape = "0.2"
+netease-qq-music-api = "=0.1.0"
 ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 qrcodegen = "1.8.0"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "cookies"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
@@ -25,5 +27,9 @@ uuid = { version = "1", features = ["v4"] }
 [build-dependencies]
 cxx-build = "1"
 
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-keyring = { version = "3.6.3", features = ["apple-native", "windows-native"] }
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+security-framework-sys = "2.17"

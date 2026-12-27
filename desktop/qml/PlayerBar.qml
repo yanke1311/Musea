@@ -56,20 +56,7 @@ Item {
         ToolTip.visible: hovered
         ToolTip.text: description
         contentItem: Item {
-            Image {
-                id: commentGlyph
-                anchors.centerIn: parent
-                width: 18
-                height: 18
-                sourceSize: Qt.size(36, 36)
-                opacity: action.enabled ? 1 : 0.4
-                source: action.symbol === "comment" ? "data:image/svg+xml," + encodeURIComponent(
-                    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="' +
-                    (action.emphasized ? theme.accentDeep : bar.controlInk).toString() +
-                    '" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5c0 4.6-4 8-9 8-1.4 0-2.7-.2-3.9-.7L4 21l.9-4C3.7 15.6 3 13.7 3 11.5 3 6.9 7 3.5 12 3.5s9 3.4 9 8Z"/><path d="M8 10h8m-8 4h5"/></svg>') : ""
-            }
             LineIcon {
-                visible: action.symbol !== "comment" || commentGlyph.status !== Image.Ready
                 anchors.centerIn: parent
                 width: 18
                 height: 18
@@ -266,14 +253,24 @@ Item {
                         elide: Text.ElideRight
                         textFormat: Text.PlainText
                     }
-                    Label {
-                        visible: text.length > 0
-                        text: bar.controller.artist || ""
+                    RowLayout {
+                        visible: !!bar.controller.artist
                         Layout.fillWidth: true
-                        font.pixelSize: theme.caption
-                        color: bar.controlMuted
-                        elide: Text.ElideRight
-                        textFormat: Text.PlainText
+                        spacing: 5
+                        SourceBadge {
+                            provider: (bar.controller.currentKey || "").split(":")[0]
+                            visible: !!provider
+                            Layout.preferredWidth: 14
+                            Layout.preferredHeight: 14
+                        }
+                        Label {
+                            text: bar.controller.artist || ""
+                            Layout.fillWidth: true
+                            font.pixelSize: theme.caption
+                            color: bar.controlMuted
+                            elide: Text.ElideRight
+                            textFormat: Text.PlainText
+                        }
                     }
                     // 加载较久时的状态提示（正在加载 / 正在恢复播放），不与失败提示同时出现。
                     Label {
@@ -299,11 +296,12 @@ Item {
                 }
 
                 HeartButton {
-                    visible: bar.controller.currentBvid.length > 0
+                    readonly property bool music: /^(netease|qqmusic):/.test(bar.controller.currentKey || "")
+                    visible: music || bar.controller.currentBvid.length > 0
                     iconSize: 18
-                    marked: bar.controller.isFavorite(bar.controller.currentBvid, bar.controller.currentCid, bar.controller.favoriteIds, bar.controller.firstPartIds)
+                    marked: music ? bar.controller.favoriteIds.includes(bar.controller.currentKey) : bar.controller.isFavorite(bar.controller.currentBvid, bar.controller.currentCid, bar.controller.favoriteIds, bar.controller.firstPartIds)
                     description: marked ? "取消喜欢这首歌" : "喜欢这首歌"
-                    onClicked: bar.controller.toggleFavorite(bar.controller.currentBvid, bar.controller.currentCid, bar.controller.title, bar.controller.artist, bar.controller.cover)
+                    onClicked: music ? bar.controller.toggleTrackFavorite(bar.controller.currentKey, bar.controller.title, bar.controller.artist, bar.controller.cover) : bar.controller.toggleFavorite(bar.controller.currentBvid, bar.controller.currentCid, bar.controller.title, bar.controller.artist, bar.controller.cover)
                 }
                 TransportButton {
                     id: moreButton
@@ -573,13 +571,14 @@ Item {
                     id: commentsButton
                     implicitWidth: 32
                     implicitHeight: 32
+                    visible: bar.controller.currentBvid.length > 0
                     symbol: "comment"
                     description: bar.commentsOpen ? "收起视频评论" : "查看视频评论"
                     emphasized: bar.commentsOpen
-                    enabled: bar.controller.currentBvid.length > 0
                     onClicked: bar.showComments()
                 }
                 DockButton {
+                    visible: !(bar.controller.currentKey || "").includes(":mv:")
                     text: "词"
                     marked: bar.floatingLyricsOpen
                     enabled: bar.controller.currentEntryId !== 0
@@ -587,6 +586,7 @@ Item {
                     onClicked: bar.toggleFloatingLyrics()
                 }
                 DockButton {
+                    objectName: "subtitleToggle"
                     visible: bar.expanded && bar.controller.currentBvid.length > 0
                     text: bar.controller.subtitlesBusy ? "…" : theme.subtitleKind(bar.controller.subtitleLanguage)
                     marked: bar.controller.subtitlesEnabled

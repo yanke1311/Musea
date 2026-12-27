@@ -91,6 +91,7 @@ ApplicationWindow {
         property int sidebarWidth: 240
         property int glassOpacity: 90
         property int fontScale: 100
+        property bool dark: false
         property bool compactDensity: false
         property int lyricOffsetMs: 0
     }
@@ -107,6 +108,8 @@ ApplicationWindow {
             }
         }
     }
+    Binding { target: ThemePalette; property: "reduceMotion"; value: preferences.reduceMotion }
+    Binding { target: ThemePalette; property: "dark"; value: preferences.dark }
     Binding { target: ThemePalette; property: "themeId"; value: preferences.themeId }
     Binding { target: ThemePalette; property: "customAccent"; value: preferences.customAccent }
     Binding { target: ThemePalette; property: "cornerRadius"; value: preferences.cornerRadius }
@@ -128,7 +131,6 @@ ApplicationWindow {
 
     Component.onCompleted: {
         player.setSubtitlesEnabled(preferences.aiEnabled)
-        player.refreshDiscovery()
     }
 
     function navigate(destination) {
@@ -139,12 +141,12 @@ ApplicationWindow {
 
     function submitSearch(text) {
         const keyword = text.trim()
-        if (!keyword || player.searchBusy) return
+        if (!keyword || !player.activeAccounts.length) return
         topBar.searchText = keyword
         searchPage.blankQuery = false
         searchPage.recordSearch(keyword)
         navigate("search")
-        player.searchVideos(keyword)
+        player.searchVideos(keyword, searchPage.scope)
     }
 
     function toggleSidePanel(mode) {
@@ -191,7 +193,7 @@ ApplicationWindow {
             onNavigate: destination => root.navigate(destination)
             onShowSavePlaylist: source => savePlaylistDialog.present(source)
             onShowSettings: source => settingsDialog.present(source)
-            onShowAccount: source => loginDialog.present(source)
+            onShowPlugins: source => settingsDialog.presentSection(3, source)
         }
 
         Rectangle {
@@ -210,14 +212,18 @@ ApplicationWindow {
                     controller: root.player
                     canGoBack: root.pageIndex > 0
                     canGoForward: root.pageIndex + 1 < root.pageHistory.length
-                    canRefresh: root.page === "home" && !root.player.discoveryBusy
+                    canRefresh: root.player.activeAccounts.length > 0 && (root.page === "home" || root.page === "live") && !root.player.discoveryBusy && !homePage.refreshing
+                    onRefreshRequested: { root.player.refreshDiscovery(); homePage.refresh() }
                     Layout.fillWidth: true
                     Layout.preferredHeight: theme.topbarHeight
                     onBack: root.pageIndex -= 1
                     onForward: root.pageIndex += 1
+                    onShowAccount: source => settingsDialog.presentSection(4, source)
+                    onShowSettings: source => settingsDialog.presentSection(0, source)
                     onImportLink: source => importDialog.present(source)
                     onThemeSelected: themeId => preferences.themeId = themeId
                     onRequestCustomAccent: source => accentPicker.present(source)
+                    onBrowseSearch: if (root.player.activeAccounts.length) root.navigate("search")
                     onSearch: text => root.submitSearch(text)
                 }
 
@@ -226,15 +232,26 @@ ApplicationWindow {
                     Layout.fillHeight: true
 
                     HomePage {
-                        visible: root.page === "home"
+                        id: homePage
+                        onOpenVideo: root.showImmersive(true)
+                        visible: ["home","creators","live"].includes(root.page) || root.page.startsWith("source:")
+                        section: root.page
+                        onRequestAccount: source => settingsDialog.presentSection(4, source)
                         anchors.fill: parent
                         controller: root.player
                         motionEnabled: !preferences.reduceMotion
                         onShowParts: (bvid, title, source) => root.inspectParts(bvid, title, source)
                         onTrySearch: keyword => root.submitSearch(keyword)
                     }
+                    MusicCatalog {
+                        visible: root.page === "rank"
+                        anchors.fill: parent
+                        controller: root.player
+                        section: "rank"
+                    }
                     SearchPage {
                         id: searchPage
+                        onScopeSelected: if (!blankQuery) root.player.searchVideos(topBar.searchText, scope)
                         visible: root.page === "search"
                         anchors.fill: parent
                         controller: root.player
@@ -251,7 +268,8 @@ ApplicationWindow {
                         onShowSavePlaylist: source => savePlaylistDialog.present(source)
                     }
                     FavoritesPage {
-                        visible: root.page === "favorites"
+                        recent: root.page === "recent"
+                        visible: recent || root.page === "favorites"
                         anchors.fill: parent
                         controller: root.player
                     }
@@ -313,15 +331,15 @@ ApplicationWindow {
             if (collectionOpen) sidePanel.close()
             else root.inspectParts(root.player.currentBvid, root.player.title)
         }
-        onShowLogin: loginDialog.present()
+        onShowLogin: loginDialog.openFor("bilibili")
     }
 
     FloatingLyricsWindow {
-        visible: root.floatingLyrics && root.player.currentEntryId !== 0
+        visible: root.floatingLyrics && root.player.currentEntryId !== 0 && !immersivePage.platformVideo
         x: root.x + (root.width - width) / 2
         y: root.y + root.height - height - 96
-        line: immersivePage.activeText
-        status: root.player.lyricRows.length ? "" : root.player.lyricStatus || "在播放页开启 AI 读取 B 站字幕"
+        line: immersivePage.desktopText
+        status: root.player.lyricRows.length ? "" : immersivePage.emptyStatus
         typography: immersivePage.lyricTypography
         subtitleLanguage: root.player.subtitleLanguage
         motionEnabled: !preferences.reduceMotion
@@ -512,13 +530,19 @@ ApplicationWindow {
         onActivated: settingsDialog.present()
     }
 
+    Shortcut {
+        sequence: "Ctrl+K"
+        enabled: !settingsDialog.visible && !loginDialog.visible && !root.immersive
+        onActivated: root.player.activeAccounts.length ? topBar.focusSearch() : settingsDialog.presentSection(4)
+    }
     SettingsDialog {
         id: settingsDialog
+        objectName: "settingsDialog"
         controller: root.player
         preferences: preferences
         updates: root.updates
         onRequestCustomAccent: source => accentPicker.present(source)
-        onRequestAccount: { close(); loginDialog.present() }
+        onRequestAccount: provider => loginDialog.openFor(provider)
         onRequestWindowReset: {
             root.showNormal()
             root.width = 1280
@@ -618,7 +642,7 @@ ApplicationWindow {
         CommentsView {
             controller: root.player
             panelOpen: sidePanel.visible
-            onShowLogin: loginDialog.present()
+            onShowLogin: loginDialog.openFor("bilibili")
         }
     }
 
@@ -667,6 +691,23 @@ ApplicationWindow {
 
     Connections {
         target: root.player
+        function onSourcesChanged() {
+            if (root.page.startsWith("source:") && !root.player.activeAccounts.some(a => root.page === "source:" + a.id)
+                || root.page === "rank" && !root.player.musicSources.length) {
+                root.pageHistory = ["home"]
+                root.pageIndex = 0
+            }
+            if (!root.player.activeAccounts.length) {
+                root.pageHistory = ["home"]
+                root.pageIndex = 0
+                topBar.searchText = ""
+                if (root.immersive) root.showImmersive(false)
+                sidePanel.close()
+            }
+        }
+        function onDisplayChanged() {
+            if (!root.player.currentBvid && sidePanel.visible && sidePanel.commentsMode) sidePanel.close()
+        }
         function onLyricsChanged() { preferences.aiEnabled = root.player.subtitlesEnabled }
         function onMessageChanged() {
             if (root.player.message && root.player.state !== "failed") toast.show(root.player.message)

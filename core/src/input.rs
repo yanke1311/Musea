@@ -52,6 +52,11 @@ pub(crate) fn is_bvid(id: &str) -> bool {
     id.len() == 12 && id.starts_with("BV") && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// 从输入里取出 BV 号（不关心分 P）。用于第一 P 缓存这类只需要视频身份的场合。
+pub(crate) fn bvid_of(input: &str) -> Result<String, Error> {
+    parse_input(input).map(|parsed| parsed.bvid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

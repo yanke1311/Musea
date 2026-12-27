@@ -10,10 +10,15 @@ Item {
     property bool canGoBack: false
     property bool canGoForward: false
     property bool canRefresh: false
+    signal refreshRequested()
+    signal showAccount(Item source)
+    signal showSettings(Item source)
+    function focusSearch() { searchField.forceActiveFocus(); searchField.selectAll() }
     signal back()
     signal forward()
     signal importLink(Item source)
     signal search(string text)
+    signal browseSearch()
     signal themeSelected(string themeId)
     signal requestCustomAccent(Item source)
 
@@ -70,11 +75,12 @@ Item {
             description: "刷新音乐发现"
             enabled: toolbarRoot.canRefresh
             ToolTip.text: toolbarRoot.controller.discoveryError || description
-            onClicked: toolbarRoot.controller.refreshDiscovery()
+            onClicked: toolbarRoot.refreshRequested()
         }
 
         TextField {
             id: searchField
+            onActiveFocusChanged: if (activeFocus && enabled) toolbarRoot.browseSearch()
             Layout.preferredWidth: 360
             Layout.maximumWidth: 360
             Layout.fillWidth: true
@@ -86,7 +92,8 @@ Item {
             verticalAlignment: Text.AlignVCenter
             font.pixelSize: theme.body
             color: theme.text1
-            placeholderText: "搜索音乐"
+            enabled: (toolbarRoot.controller.activeAccounts ?? []).length > 0
+            placeholderText: !enabled ? "登录平台后搜索音乐" : toolbarRoot.controller.biliActive ? "搜索歌曲、歌手或 UP 主" : "搜索歌曲或歌手"
             placeholderTextColor: theme.text2
             maximumLength: 100
             selectByMouse: true
@@ -175,9 +182,35 @@ Item {
 
         MuseaButton {
             id: importAction
+            visible: toolbarRoot.controller.biliActive === true
             text: "导入链接"
-            enabled: !toolbarRoot.controller.busy
+            enabled: searchField.enabled && !toolbarRoot.controller.busy
             onClicked: toolbarRoot.importLink(importAction)
+        }
+        ToolbarButton {
+            id: settings
+            symbol: "settings"
+            description: "设置"
+            onClicked: toolbarRoot.showSettings(settings)
+        }
+        ToolButton {
+            id: account
+            objectName: "platformAvatar"
+            Accessible.name: "管理平台账号"
+            Layout.preferredWidth: 56
+            Layout.preferredHeight: 40
+            padding: 0
+            onClicked: toolbarRoot.showAccount(account)
+            contentItem: RowLayout {
+                spacing: 5
+                AccountAvatar {
+                    accounts: toolbarRoot.controller.activeAccounts ?? []
+                    Layout.preferredWidth: 36
+                    Layout.preferredHeight: 36
+                }
+                LineIcon { name: "down"; color: theme.text2; Layout.preferredWidth: 13; Layout.preferredHeight: 13 }
+            }
+            background: Rectangle { color: account.hovered ? theme.bgHover : "transparent"; radius: 18 }
         }
     }
 }

@@ -40,6 +40,7 @@ Item {
             font.weight: Font.DemiBold
             Accessible.ignored: true
         }
+        Skeleton { anchors.fill: parent; radius: width/2; visible: portrait.status === Image.Loading }
         Image {
             id: portrait
             objectName: "commentPortrait"

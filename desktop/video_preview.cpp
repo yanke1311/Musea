@@ -8,6 +8,12 @@ VideoPreview::VideoPreview(QObject* parent) : QObject(parent) {
     timeout_.setSingleShot(true);
     timeout_.setInterval(15000);
     // 解码与画框的可见性解耦，隐藏的 QML 画框也能等到首帧再淡入。
+    // 平台 MV 是带音轨的独立视频，音画均由主播放器驱动。
+    connect(&directSink_, &QVideoSink::videoFrameChanged, this, [this](const QVideoFrame& frame) {
+        if (!direct_ || !master_ || !frame.isValid()) return;
+        if (sink_) sink_->setVideoFrame(frame);
+        setReady(true);
+    });
     player_.setVideoSink(&decoderSink_);
     connect(&decoderSink_, &QVideoSink::videoFrameChanged, this, [this](const QVideoFrame& frame) {
         if (!frame.isValid() || !aligned_ || player_.source().isEmpty() || !master_) return;
@@ -33,9 +39,22 @@ VideoPreview::VideoPreview(QObject* parent) : QObject(parent) {
     });
 }
 
-void VideoPreview::setMaster(QMediaPlayer* master) {
-    if (master_) disconnect(master_, nullptr, this, nullptr);
+void VideoPreview::setMaster(QMediaPlayer* master, bool direct) {
+    if (master_) {
+        disconnect(master_, nullptr, this, nullptr);
+        if (direct_) master_->setVideoSink(nullptr);
+    }
+    if (direct_ || direct) {
+        setSource({});
+        directSink_.setVideoFrame({});
+        if (sink_) sink_->setVideoFrame({});
+    }
+    direct_ = direct;
     master_ = master;
+    if (direct_) {
+        master_->setVideoSink(&directSink_);
+        return;
+    }
     lastMasterPosition_ = -1;
     connect(master, &QMediaPlayer::positionChanged, this, [this](qint64 position) {
         const bool jumped = lastMasterPosition_ < 0 || std::abs(position - lastMasterPosition_) > 900;
@@ -63,7 +82,7 @@ void VideoPreview::setSource(const QUrl& source) {
 
 void VideoPreview::attachSink(QObject* object) {
     sink_ = qobject_cast<QVideoSink*>(object);
-    if (sink_ && ready_) sink_->setVideoFrame(decoderSink_.videoFrame());
+    if (sink_ && ready_) sink_->setVideoFrame(direct_ ? directSink_.videoFrame() : decoderSink_.videoFrame());
 }
 
 void VideoPreview::setReady(bool value) {

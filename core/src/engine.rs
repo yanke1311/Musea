@@ -1,12 +1,14 @@
-//! 编排层：把会话状态机、来源解析、媒体转发与存储接成一条业务链路。
+//! 编排层：把会话状态机、音源插件、媒体转发与存储接成一条业务链路。
 //! 关键点：仅在用户请求播放（Intent::Start）时才取短时效音轨并登记令牌。
+//! 取源统一通过 `ProviderRegistry` 分发到来源插件；播放器、队列、恢复机制对来源透明。
 //! 播放失败后的自动恢复也在这里协调：先保住有效进度，再按预算挑选候选地址或刷新播放地址。
+//! 三个插件共用这一套恢复机制，插件内部不各自实现重试。
 
 use crate::error::Error;
-use crate::input::parse_input;
 use crate::media::{Failure as UpstreamFailure, MediaRouter};
-use crate::session::{Intent, PlayOrder, PlayState, QueueItem, Session, Track};
-use crate::source::{self, AudioTrack, PartInfo, TrackMeta};
+use crate::provider::{self, AudioTrack, PlaybackSource, ProviderRegistry, ProviderStatus, Resolved};
+use crate::provider::bilibili;
+use crate::session::{Intent, PlayOrder, PlayState, QueueItem, Session, Track, TrackKey};
 use crate::store::{Playlist, Snapshot, Store};
 use reqwest::{Client, Url};
 use std::collections::HashSet;
@@ -18,7 +20,7 @@ use uuid::Uuid;
 
 /// 自动恢复最多重新加载播放器的次数；超过后停留失败，等待用户手动重试。
 const MAX_AUTO_RECOVERIES: u8 = 2;
-/// 每轮恢复最多向 B 站重新请求一次播放地址（签名地址可能已过期）。
+/// 每轮恢复最多重新请求一次播放地址（签名地址可能已过期）。
 const MAX_SOURCE_REFRESHES: u8 = 1;
 /// 一轮恢复累计占用的上限（含重新加载），各层重试共用，不逐层叠加。
 const RECOVERY_BUDGET: Duration = Duration::from_secs(15);
@@ -104,10 +106,10 @@ struct Recovery {
     last_report: Option<(Instant, u64)>,
 }
 
-/// 自动恢复预选的音源：缓存候选里的某条音轨，或刷新播放地址得到的新候选。
+/// 选中刷新结果后直接交给新会话，不能再请求一次并用旧下标访问新列表。
 enum Selection {
     Cached(usize),
-    Refreshed(Vec<AudioTrack>, usize),
+    Refreshed(usize, provider::HttpMediaSource),
 }
 
 impl Recovery {
@@ -130,6 +132,7 @@ pub struct PlaybackView {
     pub source: String,
     pub message: String,
     pub resume_ms: u64,
+    /// B 站视频第一 P 的 CID；非 B 站资源或未知时为 0。
     pub first_cid: u64,
     pub queue_changed: bool,
     pub has_next: bool,
@@ -159,14 +162,19 @@ pub struct Engine {
     port: u16,
     session: Session,
     store: Store,
+    /// 全部音源插件。启用状态从数据库恢复，账号状态由账号会话写入。
+    providers: ProviderRegistry,
     /// 当前会话登记的令牌，切歌/停止时撤销，旧地址立即失效。
     token: Option<Uuid>,
     video_token: Option<Uuid>,
+    /// 当前令牌对应的媒体上下文（撤销预览等场景需要）。
     /// 当前会话恢复播放位置，仅由播放 Begin 时消费。
     resume_ms: u64,
     /// 当前令牌登记的音轨候选（按优先级）及其选中的音轨下标，恢复时优先从中挑选。
     audio_plan: Vec<AudioTrack>,
     audio_index: usize,
+    /// 最近一次成功解析得到的代理请求上下文；复用缓存候选恢复时不再取源，直接沿用它。
+    media_context: provider::MediaContext,
     recovery: Recovery,
     #[cfg(test)]
     audio_fixture: Option<Result<Vec<AudioTrack>, Error>>,
@@ -183,8 +191,8 @@ pub struct Engine {
 impl Engine {
     pub fn new(data_dir: impl AsRef<Path>) -> Result<Self, Error> {
         let runtime = Runtime::new().map_err(|e| Error::Internal(e.to_string()))?;
-        let client = source::make_client()?;
-        let media = MediaRouter::new(client.clone(), source::REFERER);
+        let client = provider::bilibili::make_client()?;
+        let media = MediaRouter::new(client.clone());
         let listener = runtime
             .block_on(tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)))
             .map_err(|e| Error::Internal(e.to_string()))?;
@@ -199,6 +207,12 @@ impl Engine {
         let mut session = Session::new();
         session.restore(snap.queue, snap.current_index, snap.next_entry, snap.next_session);
         session.set_play_order(store.play_order()?);
+        let providers = ProviderRegistry::builtin();
+        let enabled: std::collections::HashMap<String, bool> = providers.ids().into_iter()
+            .map(|id| store.provider_enabled(id).map(|value| (id.to_owned(), value)))
+            .collect::<Result<_, _>>()?;
+        providers.set_enabled_map(&enabled);
+        session.set_sources(providers.active().iter().filter(|p| p.info().has(provider::Capability::Playback)).map(|p| p.info().id.to_owned()).collect());
 
         Ok(Self {
             runtime,
@@ -207,11 +221,13 @@ impl Engine {
             port,
             session,
             store,
+            providers,
             token: None,
             video_token: None,
             resume_ms: snap.progress_ms,
             audio_plan: Vec::new(),
             audio_index: 0,
+            media_context: provider::MediaContext { referer: None, content_type: "application/octet-stream".to_owned() },
             recovery: Recovery::default(),
             #[cfg(test)]
             audio_fixture: None,
@@ -238,60 +254,103 @@ impl Engine {
         Ok(())
     }
 
-    /// B 站接口请求的公共部分：地址、Referer 与查询参数；超时与取消由调用方按场景附加。
+    /// 本次打开若执行了旧库升级，返回升级前备份的路径（供「关于」页提示降级恢复方式）。
+    pub fn database_backup(&self) -> Option<String> {
+        self.store.backup().map(|backup| backup.path.to_string_lossy().into_owned())
+    }
+
+    /// 全部音源插件的状态，供设置页与界面动态生成入口。
+    pub fn providers(&self) -> Vec<ProviderStatus> { self.providers.status() }
+
+    /// 启用或关闭音源插件。关闭只隐藏来源并停止新请求，不删除任何本地数据。
+    pub fn set_provider_enabled(&mut self, id: &str, enabled: bool) -> Result<(), Error> {
+        if !provider::is_builtin(id) { return Err(Error::Unsupported(format!("未安装的音源：{id}"))); }
+        self.store.set_provider_enabled(id, enabled)?;
+        self.providers.set_enabled(id, enabled);
+        self.sync_sources();
+        Ok(())
+    }
+
+    /// 仅切换可见范围。暂停失效来源的传输，但保留完整队列以及上次保存的断点。
+    pub fn sync_sources(&mut self) {
+        self.session.set_sources(self.providers.active().iter().filter(|p| p.info().has(provider::Capability::Playback)).map(|p| p.info().id.to_owned()).collect());
+        if self.session.playback().track.is_some_and(|track| !self.session.visible(&track)) {
+            // 串行 Worker 执行到这里时，当前引擎的取源已结束。取消由调用方在排队前发出。
+            self.session.suspend();
+            self.media.revoke(self.token.take());
+            self.clear_preview();
+            self.audio_plan.clear();
+            self.recovery = Recovery::default();
+        }
+    }
+
+    /// 首页问候使用的昵称来源：用户明确选择的平台优先，否则按 QQ 音乐 → 网易云 → B 站回退。
+    pub fn preferred_name_provider(&self) -> Result<String, Error> {
+        self.store.preferred_name_provider()
+    }
+
+    pub fn set_preferred_name_provider(&self, id: &str) -> Result<(), Error> {
+        if !id.is_empty() && !provider::is_builtin(id) { return Err(Error::Unsupported(format!("未安装的音源：{id}"))); }
+        self.store.set_preferred_name_provider(id)
+    }
+
+    /// 音乐现场的内置精品补充策略。
+    pub fn curated_mode(&self) -> Result<String, Error> { self.store.curated_mode() }
+
+    pub fn set_curated_mode(&self, mode: &str) -> Result<(), Error> { self.store.set_curated_mode(mode) }
+
+    /// 平台接口请求的公共部分：地址、Referer 与查询参数；超时与取消由调用方按场景附加。
     fn api_request(&self, path: &str, params: &[(&str, &str)]) -> reqwest::RequestBuilder {
-        self.client.get(format!("{}{path}", source::API)).header("Referer", source::REFERER).query(params)
+        self.client.get(format!("{}{path}", provider::bilibili::api_origin())).header("Referer", provider::bilibili::referer()).query(params)
     }
 
     fn get_json(&self, path: &str, params: &[(&str, &str)]) -> Result<String, Error> {
         self.runtime.block_on(fetch_text(self.api_request(path, params).timeout(Duration::from_secs(15))))
     }
 
-    /// `?p=N` 导入该分 P；BV 号或未写 `?p` 缺省导入第一 P。
-    pub fn open(&mut self, input: &str) -> Result<QueueSnapshot, Error> {
-        let parsed = parse_input(input)?;
-        let (meta, parts): (TrackMeta, Vec<PartInfo>) =
-            source::fetch_view(|p, q| self.get_json(p, q), &parsed.bvid)?;
-        let part = source::pick_part(&parts, parsed.part)?;
-        self.remember_first_part(&parsed.bvid, &parts);
-        self.enqueue(vec![Self::make_track(&parsed.bvid, &meta, part, parts.len())])
+    fn check_link(&self, input: &str) -> Result<(), Error> {
+        for id in self.providers.ids() {
+            if self.providers.get(id)?.parse_link(input).is_ok() {
+                self.providers.require(id, provider::Capability::LinkImport)?;
+                return if id == bilibili::ID { Ok(()) } else { Err(Error::Unsupported("该平台暂不支持导入".into())) };
+            }
+        }
+        Err(Error::InvalidInput)
     }
 
-    pub fn video_parts(&self, input: &str) -> Result<(TrackMeta, Vec<PartInfo>), Error> {
-        let parsed = parse_input(input)?;
-        let result = source::fetch_view(|p, q| self.get_json(p, q), &parsed.bvid)?;
-        self.remember_first_part(&parsed.bvid, &result.1);
+    /// 把链接或 BV 号对应的单个分 P 加入队列：显式 `?p=N` 导入该分 P，否则第一 P。
+    pub fn open(&mut self, input: &str) -> Result<QueueSnapshot, Error> {
+        let tracks = self.video_tracks(input, false)?;
+        self.enqueue(tracks)
+    }
+
+    /// 视频信息与分 P 列表（B 站专属：选集面板）。
+    pub fn video_parts(&self, input: &str) -> Result<(provider::bilibili::TrackMeta, Vec<provider::bilibili::PartInfo>), Error> {
+        self.check_link(input)?;
+        let result = self.providers.bilibili().episodes(&|p, q| self.get_json(p, q), input)?;
+        if let Ok(first) = crate::source::pick_part(&result.1, 1) {
+            self.store.remember_first_part(&crate::input::bvid_of(input)?, first.cid)?;
+        }
         Ok(result)
     }
 
-    fn video_tracks(&self, input: &str) -> Result<Vec<Track>, Error> {
-        let parsed = parse_input(input)?;
-        let (meta, parts) = source::fetch_view(|p, q| self.get_json(p, q), &parsed.bvid)?;
-        let selected = source::pick_part(&parts, parsed.part)?;
-        self.remember_first_part(&parsed.bvid, &parts);
-        let tracks = if parsed.explicit_part {
-            vec![Self::make_track(&parsed.bvid, &meta, selected, parts.len())]
-        } else {
-            parts.iter().map(|part| Self::make_track(&parsed.bvid, &meta, part, parts.len())).collect()
-        };
+    fn video_tracks(&self, input: &str, all: bool) -> Result<Vec<Track>, Error> {
+        self.check_link(input)?;
+        let (tracks, first) = self.providers.bilibili().link_tracks(&|p, q| self.get_json(p, q), input, all)?;
+        self.store.remember_first_part(&crate::input::bvid_of(input)?, first)?;
         Ok(tracks)
     }
 
     pub fn play_video(&mut self, input: &str) -> Result<(QueueSnapshot, PlaybackView), Error> {
-        let tracks = self.video_tracks(input)?;
+        let tracks = self.video_tracks(input, true)?;
         self.enqueue_and_play(tracks)
     }
 
     pub fn enqueue_video(&mut self, input: &str) -> Result<(QueueSnapshot, u64), Error> {
-        let tracks = self.video_tracks(input)?;
-        let first = self.session.queue().len();
+        let tracks = self.video_tracks(input, true)?;
+        let entry_id = self.session.next_entry_id();
         let snapshot = self.enqueue(tracks)?;
-        let entry_id = snapshot.queue[first].entry_id;
         Ok((snapshot, entry_id))
-    }
-
-    fn remember_first_part(&self, bvid: &str, parts: &[PartInfo]) {
-        if let Ok(part) = source::pick_part(parts, 1) { self.store.remember_first_part(bvid, part.cid); }
     }
 
     fn enqueue(&mut self, tracks: Vec<Track>) -> Result<QueueSnapshot, Error> {
@@ -302,19 +361,8 @@ impl Engine {
         self.queue_snapshot()
     }
 
-    fn make_track(bvid: &str, meta: &TrackMeta, part: &PartInfo, total: usize) -> Track {
-        Track {
-            bvid: bvid.to_owned(),
-            cid: part.cid,
-            title: if total > 1 { format!("{} · {}", meta.title, part.name) } else { meta.title.clone() },
-            video_title: Some(meta.title.clone()),
-            artist: meta.artist.clone(),
-            cover: meta.cover.clone(),
-        }
-    }
-
     pub fn queue(&self) -> Result<Vec<QueueItem>, Error> {
-        Ok(self.session.queue().to_vec())
+        Ok(self.session.visible_queue().cloned().collect())
     }
 
     pub fn queue_snapshot(&self) -> Result<QueueSnapshot, Error> {
@@ -324,7 +372,7 @@ impl Engine {
     /// 队列快照统一在这里构造：导航能力永远与队列当前状态一致。
     fn snapshot(&self, session: &Session, stop: bool, clear_current: bool) -> QueueSnapshot {
         QueueSnapshot {
-            queue: session.queue().to_vec(),
+            queue: session.visible_queue().cloned().collect(),
             duplicate_count: session.duplicate_entries().len() as u64,
             stop,
             clear_current,
@@ -338,7 +386,8 @@ impl Engine {
     }
 
     fn view(&self, session: &Session) -> PlaybackView {
-        let pb = session.playback();
+        let mut pb = session.playback();
+        if pb.track.as_ref().is_some_and(|t| !session.visible(t)) { pb.track = None; pb.entry_id = None; }
         // 只有刚切歌（Loading）时才把新音源地址交给 Qt 播放；
         // Failed/Idle/Paused 返回空地址，避免把旧令牌或失效地址重新交给播放器。
         let source = if pb.state == PlayState::Loading {
@@ -357,7 +406,8 @@ impl Engine {
             state: pb.state,
             session: pb.session,
             entry_id: pb.entry_id,
-            first_cid: pb.track.as_ref().and_then(|track| self.store.first_part(&track.bvid)).unwrap_or(0),
+            first_cid: pb.track.as_ref().and_then(|track| bilibili::episode(&track.key))
+                .and_then(|(bvid, _)| self.store.first_part(&bvid)).unwrap_or(0),
             queue_changed: false,
             track: pb.track,
             source,
@@ -372,28 +422,44 @@ impl Engine {
         }
     }
 
-    /// 重新请求播放地址；正常加载与自动恢复刷新共用。
-    fn resolve_audio(&self, track: &Track) -> Result<Vec<AudioTrack>, Error> {
+    /// 向来源插件解析播放资源。正常加载与自动恢复刷新共用；恢复刷新的等待受剩余预算约束，
+    /// 并可被用户操作取消：Worker 串行执行，不能让一次网络请求把切歌卡住。
+    fn resolve_source(&self, track: &Track, refresh: bool, budget: Duration, generation: u64) -> Result<Resolved, Error> {
         #[cfg(test)]
         // 单元测试不得访问真实站点：只使用注入的结果。
-        if let Some(result) = &self.audio_fixture {
-            return result.clone();
+        if let Some(result) = if refresh { &self.refresh_fixture } else { &self.audio_fixture } {
+            let refined = self.refined_for_test(track)?;
+            return result.clone().map(|tracks| Resolved {
+                refined,
+                source: PlaybackSource::Http(provider::HttpMediaSource { tracks, context: bilibili::media_context() }),
+            });
         }
-        source::fetch_audio(|p, q| self.get_json(p, q), &track.bvid, track.cid)
+        self.providers.require(&track.key.provider, provider::Capability::Playback)?;
+        if track.key.provider != bilibili::ID {
+            if !provider::catalog::song_key(&track.key) { return Err(Error::InvalidInput); }
+            let resolve = async {
+                tokio::time::timeout(budget.min(Duration::from_secs(15)), self.providers.resolve_song(&track.key))
+                    .await.map_err(|_| Error::Network("获取歌曲播放地址超时".into()))?
+            };
+            return self.await_cancellable(&RECOVERY_GENERATION, generation, resolve)?;
+        }
+        let provider = self.providers.get(&track.key.provider)?;
+        let get = |path: &str, params: &[(&str, &str)]| {
+            let request = self.api_request(path, params).timeout(if refresh { budget } else { Duration::from_secs(15) });
+            if refresh { self.await_cancellable(&RECOVERY_GENERATION, generation, fetch_text(request)).and_then(|body| body) }
+            else { self.runtime.block_on(fetch_text(request)) }
+        };
+        provider.resolve(track, refresh, &get)
     }
 
-    /// 自动恢复时刷新播放地址。等待受剩余预算约束，并可被用户操作取消：Worker 串行执行，
-    /// 不能让一次网络请求把切歌卡住。`generation` 是界面报告失败时的取消代次。
-    fn refresh_audio(&self, track: &Track, budget: Duration, generation: u64) -> Result<Vec<AudioTrack>, Error> {
-        #[cfg(test)]
-        // 单元测试不得访问真实站点：只使用注入的结果。
-        if let Some(result) = &self.refresh_fixture {
-            return result.clone();
-        }
-        source::fetch_audio(|path, params| {
-            let request = self.api_request(path, params).timeout(budget);
-            self.await_cancellable(&RECOVERY_GENERATION, generation, fetch_text(request))?
-        }, &track.bvid, track.cid)
+    /// 测试用：历史未指定分 P 的收藏，用注入的解析器得到第一 P。
+    #[cfg(test)]
+    fn refined_for_test(&self, track: &Track) -> Result<Option<TrackKey>, Error> {
+        let Some(resolve) = self.first_part_fixture else { return Ok(None) };
+        let Some((bvid, 0)) = bilibili::episode(&track.key) else { return Ok(None) };
+        let cid = resolve(&bvid)?;
+        if cid == 0 { return Err(Error::NoPart); }
+        Ok(Some(TrackKey::new(provider::ids::BILIBILI, bilibili::episode_id(&bvid, cid))))
     }
 
     /// 在 Worker 线程上等待一个网络请求，直到它结束或取消代次变化；请求 future 被丢弃即断开连接。
@@ -406,11 +472,14 @@ impl Engine {
         })
     }
 
+    /// 视频预览（B 站专属）：只有当前播放的正是这一分 P 时才转发画面。
     pub fn publish_preview(&mut self, bvid: &str, cid: u64, source: &str) -> Result<String, Error> {
-        let current = self.session.playback().track.ok_or(Error::NoVideo)?;
-        if current.bvid != bvid || current.cid != cid { return Err(Error::NoVideo); }
-        let url = reqwest::Url::parse(source).ok().filter(source::allowed_media).ok_or(Error::NoVideo)?;
-        let token = self.media.register_video(url).map_err(Error::Internal)?;
+        self.providers.require(bilibili::ID, provider::Capability::Video)?;
+        let playback = self.session.playback();
+        let Some(key) = playback.track.map(|track| track.key).filter(|key| key.provider == provider::ids::BILIBILI) else { return Err(Error::NoVideo) };
+        if bilibili::episode(&key) != Some((bvid.to_owned(), cid)) { return Err(Error::NoVideo); }
+        let url = reqwest::Url::parse(source).ok().filter(crate::source::allowed_media).ok_or(Error::NoVideo)?;
+        let token = self.media.register_video(url, bilibili::media_context()).map_err(Error::Internal)?;
         self.media.revoke(self.video_token.replace(token));
         Ok(self.media.video_url(self.port, token))
     }
@@ -453,11 +522,30 @@ impl Engine {
         self.media.revoke(self.token.take());
         let mut queue_changed = false;
         if let Intent::Start { session, entry_id, track, .. } = intent {
-            let unresolved = track.cid == 0;
-            let result = self.resolve_playing_track(entry_id, track).and_then(|track| {
-                queue_changed = unresolved;
-                self.install_source(session, track, recovery)
-            });
+            let result = (|| {
+                let (index, plan, deadline) = match recovery {
+                    Some((Selection::Cached(index), end)) => (index, None, Some(end)),
+                    Some((Selection::Refreshed(index, plan), end)) => (index, Some(plan), Some(end)),
+                    None => {
+                        self.recovery = Recovery::default();
+                        self.audio_plan.clear();
+                        let resolved = self.resolve_source(&track, false, RECOVERY_BUDGET, recovery_generation())?;
+                        if let Some(key) = resolved.refined.filter(|key| *key != track.key) {
+                            self.adopt_refined(entry_id, key)?;
+                            queue_changed = true;
+                        }
+                        let PlaybackSource::Http(plan) = resolved.source else {
+                            return Err(Error::Unsupported("当前客户端暂不支持该来源的播放方式".into()));
+                        };
+                        (0, Some(plan), None)
+                    }
+                };
+                if let Some(plan) = plan {
+                    self.audio_plan = plan.tracks;
+                    self.media_context = plan.context;
+                }
+                self.install_source(session, &track, index, deadline)
+            })();
             match result {
                 Ok(()) => {}
                 Err(error) => { self.session.on_failed(session, &error.user_message()); }
@@ -468,27 +556,28 @@ impl Engine {
         Ok(playback)
     }
 
+    /// 用解析后更精确的资源身份替换队列里的条目并持久化；进度随同一事务保留。
+    fn adopt_refined(&mut self, entry_id: u64, key: TrackKey) -> Result<(), Error> {
+        let mut next = self.session.clone();
+        let Some(index) = next.queue().iter().position(|item| item.entry_id == entry_id) else { return Ok(()) };
+        next.replace_track(entry_id, Track { key: key.clone(), ..next.queue()[index].track.clone() });
+        self.persist_with_progress(&next, Some(self.resume_ms))?;
+        self.session = next;
+        if let Some((bvid, cid)) = bilibili::episode(&key) {
+            self.store.remember_first_part(&bvid, cid)?;
+        }
+        Ok(())
+    }
+
     /// 为新会话登记音源。自动恢复使用预选的候选、避开失败地址，并带上本轮恢复的截止时间；
     /// 其他加载重新解析并开启新一轮。
-    fn install_source(&mut self, session: u64, track: Track, recovery: Option<(Selection, Instant)>) -> Result<(), Error> {
-        let (index, deadline) = match recovery {
-            Some((Selection::Cached(index), deadline)) => (index, Some(deadline)),
-            Some((Selection::Refreshed(plan, index), deadline)) => {
-                self.audio_plan = plan;
-                (index, Some(deadline))
-            }
-            None => {
-                self.recovery = Recovery::default();
-                self.audio_plan = self.resolve_audio(&track)?;
-                (0, None)
-            }
-        };
-        let audio = &self.audio_plan[index];
+    fn install_source(&mut self, session: u64, track: &Track, index: usize, deadline: Option<Instant>) -> Result<(), Error> {
+        let audio = self.audio_plan.get(index).ok_or(Error::NoAudio)?;
         let candidates = audio.urls.iter().filter(|url| !self.recovery.failed.contains(url)).cloned().collect();
-        let token = self.media.register_until(candidates, deadline).map_err(Error::Internal)?;
+        let token = self.media.register_until(candidates, deadline, self.media_context.clone()).map_err(Error::Internal)?;
         eprintln!(
-            "[engine] audio source registered session={} entry_id={} bvid={} cid={} track={} bandwidth={} hosts=[{}]",
-            session, self.session.current_entry().unwrap_or(0), track.bvid, track.cid,
+            "[engine] audio source registered session={} entry_id={} provider={} source_id={} track={} bandwidth={} hosts=[{}]",
+            session, self.session.current_entry().unwrap_or(0), track.key.provider, track.key.source_id,
             audio.id.unwrap_or(0), audio.bandwidth,
             audio.urls.iter().filter_map(|url| url.host_str()).collect::<Vec<_>>().join(",")
         );
@@ -525,6 +614,9 @@ impl Engine {
     }
 
     pub fn retry(&mut self) -> Result<PlaybackView, Error> {
+        if let Some(track) = self.session.playback().track {
+            self.providers.require(&track.key.provider, provider::Capability::Playback)?;
+        }
         self.transition(|state| Ok(state.retry()))
     }
 
@@ -556,8 +648,14 @@ impl Engine {
     }
 
     pub fn ready(&mut self, session: u64) -> Result<PlaybackView, Error> {
+        let fresh = self.session.is_current(session) && self.recovery.started.is_none()
+            && self.session.playback().state == PlayState::Loading;
         self.session.on_ready(session);
         self.settle_recovery_start(session);
+        // 只记真实开始的播放；自动断流恢复同一条目不新增历史（同一资源只保留最后一次时间）。
+        if fresh && let Some(track) = self.session.playback().track {
+            let _ = self.store.note_played(&track);
+        }
         self.playback()
     }
 
@@ -588,7 +686,7 @@ impl Engine {
         generation: u64,
     ) -> Result<PlaybackView, Error> {
         let pb = self.session.playback();
-        let (Some(entry_id), Some(track)) = (pb.entry_id, pb.track) else { return self.playback() };
+        let (Some(entry_id), Some(track)) = (pb.entry_id, pb.track) else { return self.playback(); };
         if pb.session != session || matches!(pb.state, PlayState::Idle | PlayState::Failed) {
             return self.playback();
         }
@@ -606,8 +704,8 @@ impl Engine {
             .filter(|(_, failure)| matches!(failure, UpstreamFailure::Status(_) | UpstreamFailure::Connect | UpstreamFailure::Validator))
             .map(|(url, _)| url.clone()));
         eprintln!(
-            "[engine] player failed session={session} entry_id={entry_id} bvid={} kind={} reason={} position_ms={position_ms} upstream_failures={} interrupted={}",
-            track.bvid, kind.label(), sanitize_reason(reason), outcome.failures.len(), outcome.interrupted.is_some()
+            "[engine] player failed session={session} entry_id={entry_id} provider={} source_id={} kind={} reason={} position_ms={position_ms} upstream_failures={} interrupted={}",
+            track.key.provider, track.key.source_id, kind.label(), sanitize_reason(reason), outcome.failures.len(), outcome.interrupted.is_some()
         );
         if kind == FailureKind::AccessDenied {
             return self.stay_failed(session, "当前音频暂无播放权限");
@@ -616,14 +714,14 @@ impl Engine {
         // 出错之后用户已经切歌或重试：自动恢复让位，紧接着执行的用户操作会接管。
         if generation != recovery_generation() {
             eprintln!("[engine] auto recovery skipped session={session} entry_id={entry_id} reason=user_action");
-            return self.stay_failed(session, give_up_message(kind, &outcome, None));
+            return self.stay_failed(session, &give_up_message(kind, &outcome, None));
         }
         if self.recovery.attempts >= MAX_AUTO_RECOVERIES || self.recovery.spent >= RECOVERY_BUDGET {
             eprintln!(
                 "[engine] auto recovery stopped session={session} entry_id={entry_id} reason=budget attempts={} spent_ms={}",
                 self.recovery.attempts, self.recovery.spent.as_millis()
             );
-            return self.stay_failed(session, give_up_message(kind, &outcome, None));
+            return self.stay_failed(session, &give_up_message(kind, &outcome, None));
         }
         // 格式错误：换一条音轨，避免反复请求同一份资源。
         if kind == FailureKind::Format && let Some(current) = self.audio_plan.get(self.audio_index) {
@@ -637,17 +735,17 @@ impl Engine {
         // 刷新期间用户已经操作：迟到的结果不应用。
         if generation != recovery_generation() {
             eprintln!("[engine] auto recovery skipped session={session} entry_id={entry_id} reason=user_action");
-            return self.stay_failed(session, give_up_message(kind, &outcome, None));
+            return self.stay_failed(session, &give_up_message(kind, &outcome, None));
         }
         let selection = match selection {
             Ok(Some(selection)) => selection,
             Ok(None) => {
                 eprintln!("[engine] auto recovery stopped session={session} entry_id={entry_id} reason=no_candidates");
-                return self.stay_failed(session, give_up_message(kind, &outcome, None));
+                return self.stay_failed(session, &give_up_message(kind, &outcome, None));
             }
             Err(error) => {
                 eprintln!("[engine] auto recovery stopped session={session} entry_id={entry_id} reason=refresh_failed");
-                return self.stay_failed(session, give_up_message(kind, &outcome, Some(&error)));
+                return self.stay_failed(session, &give_up_message(kind, &outcome, Some(&error)));
             }
         };
         self.recovery.attempts += 1;
@@ -670,7 +768,10 @@ impl Engine {
         // 刷新无论成败都占用这一次机会。
         self.recovery.refreshes += 1;
         let elapsed = self.recovery.started.map_or(Duration::ZERO, |started| started.elapsed());
-        let plan = self.refresh_audio(track, RECOVERY_BUDGET.saturating_sub(self.recovery.spent + elapsed), generation)?;
+        let budget = RECOVERY_BUDGET.saturating_sub(self.recovery.spent + elapsed);
+        let Resolved { source: PlaybackSource::Http(refreshed), .. } = self.resolve_source(track, true, budget, generation)?
+            else { return Ok(None) };
+        let plan = &refreshed.tracks;
         // 接口刚返回的地址里，签名更新过的自然不在失败记录中；与本轮已确认失败的完全相同的地址不再重复尝试。
         let current = self.audio_plan.get(self.audio_index).and_then(|candidate| candidate.id);
         let preferred = plan.iter().position(|candidate| current.is_some_and(|id| candidate.id == Some(id))).unwrap_or(0);
@@ -680,7 +781,7 @@ impl Engine {
             preferred,
             plan.get(preferred).map(|candidate| candidate.urls.iter().filter_map(|url| url.host_str()).collect::<Vec<_>>().join(",")).unwrap_or_default()
         );
-        Ok(Self::choose_track(&plan, preferred, &self.recovery.failed).map(|index| Selection::Refreshed(plan, index)))
+        Ok(Self::choose_track(plan, preferred, &self.recovery.failed).map(|i| Selection::Refreshed(i, refreshed)))
     }
 
     /// 从 `preferred` 开始轮转，找第一条还有未失败地址的音轨，尽量保持音质不变。
@@ -752,29 +853,71 @@ impl Engine {
     }
 
     pub fn save_playlist(&self, name: &str) -> Result<i64, Error> {
-        let tracks: Vec<Track> = self.session.queue().iter().map(|e| e.track.clone()).collect();
+        let tracks: Vec<Track> = self.session.visible_queue().map(|e| e.track.clone()).collect();
         self.store.save_playlist(name, &tracks)
     }
 
     pub fn playlists(&self) -> Result<Vec<Playlist>, Error> { self.store.playlists() }
 
     pub fn load_playlist(&mut self, id: i64) -> Result<QueueSnapshot, Error> {
-        self.enqueue(self.store.playlist_tracks(id)?)
+        let tracks: Vec<_> = self.store.playlist_tracks(id)?.into_iter().filter(|t| self.session.visible(t)).collect();
+        if tracks.is_empty() { return Err(Error::NoData); }
+        self.enqueue(tracks)
     }
 
     pub fn delete_playlist(&self, id: i64) -> Result<(), Error> { self.store.delete_playlist(id) }
 
     pub fn add_favorite(&self, track: &Track) -> Result<(), Error> { self.store.add_favorite(track) }
-    pub fn remove_favorite(&self, bvid: &str, cid: u64) -> Result<(), Error> { self.store.remove_favorite(bvid, cid) }
-    pub fn favorites(&self) -> Result<Vec<Track>, Error> { self.store.favorites() }
-    pub fn is_favorite(&self, bvid: &str, cid: u64) -> Result<bool, Error> { self.store.is_favorite(bvid, cid) }
+    pub fn remove_favorite(&self, key: &TrackKey) -> Result<(), Error> { self.store.remove_favorite(key) }
+    pub fn favorites(&self) -> Result<Vec<Track>, Error> { Ok(self.store.favorites()?.into_iter().filter(|t| self.session.visible(t)).collect()) }
+    pub fn is_favorite(&self, key: &TrackKey) -> Result<bool, Error> { self.store.is_favorite(key) }
 
-    pub fn play_favorite(&mut self, bvid: &str, cid: u64) -> Result<(QueueSnapshot, PlaybackView), Error> {
-        let row = self.favorites()?.into_iter().find(|row| row.bvid == bvid && row.cid == cid)
-            .ok_or(Error::NoData)?;
-        let track = Self::resolve_favorite(row, |bvid| self.first_favorite_part(bvid))?;
-        let existing = self.session.queue().iter().find(|row| row.track.bvid == track.bvid && row.track.cid == track.cid)
-            .map(|row| row.entry_id);
+    /// 最近播放，最近的在前。只读本地，不发网络请求。
+    pub fn recent(&self, limit: usize) -> Result<Vec<Track>, Error> {
+        Ok(self.store.recent(crate::store::RECENT_LIMIT)?.into_iter().filter(|t| self.session.visible(t)).take(limit).collect())
+    }
+
+    pub fn play_recent(&mut self, key: &TrackKey) -> Result<(QueueSnapshot, PlaybackView), Error> {
+        let row = self.recent(crate::store::RECENT_LIMIT)?.into_iter().find(|r| r.key == *key).ok_or(Error::NoData)?;
+        self.play_library_track(row)
+    }
+
+    /// 播放一条收藏，优先复用队列里已有的同一资源。
+    pub fn play_favorite(&mut self, key: &TrackKey) -> Result<(QueueSnapshot, PlaybackView), Error> {
+        let row = self.favorites()?.into_iter().find(|row| row.key == *key).ok_or(Error::NoData)?;
+        self.play_library_track(row)
+    }
+
+    fn validate_catalog(&self, tracks: &[Track]) -> Result<(), Error> {
+        if tracks.is_empty() { return Err(Error::NoData); }
+        for track in tracks {
+            if !provider::catalog::song_key(&track.key) || track.title.trim().is_empty() { return Err(Error::InvalidInput); }
+            self.providers.require(&track.key.provider, provider::Capability::Playback)?;
+        }
+        Ok(())
+    }
+
+    pub fn enqueue_catalog(&mut self, track: Track) -> Result<QueueSnapshot, Error> {
+        self.validate_catalog(std::slice::from_ref(&track))?;
+        self.sync_sources();
+        self.enqueue(vec![track])
+    }
+
+    pub fn play_songs(&mut self, mut tracks: Vec<Track>) -> Result<(QueueSnapshot, PlaybackView), Error> {
+        self.validate_catalog(&tracks)?;
+        self.sync_sources();
+        // 单曲复用已在队列中的条目，整组播放则保留列表顺序。
+        if tracks.len() == 1 { return self.play_library_track(tracks.remove(0)); }
+        self.enqueue_and_play(tracks)
+    }
+
+    fn play_library_track(&mut self, row: Track) -> Result<(QueueSnapshot, PlaybackView), Error> {
+        let track = self.resolve_favorite(row);
+        if let Some((bvid, cid)) = bilibili::episode(&track.key)
+            && cid != 0 && self.store.first_part(&bvid) == Some(cid) {
+            self.store.remember_first_part(&bvid, cid)?;
+        }
+        let existing = self.session.queue().iter().find(|row| row.track.key == track.key).map(|row| row.entry_id);
         if let Some(entry) = existing {
             let playback = self.play(entry)?;
             return Ok((self.queue_snapshot()?, playback));
@@ -783,34 +926,30 @@ impl Engine {
     }
 
     pub fn play_all_favorites(&mut self) -> Result<(QueueSnapshot, PlaybackView), Error> {
-        self.enqueue_and_play(self.favorites()?)
+        self.play_favorites_from("")
     }
 
-    fn resolve_playing_track(&mut self, entry_id: u64, track: Track) -> Result<Track, Error> {
-        if track.cid != 0 { return Ok(track); }
-        let resolved = Self::resolve_favorite(track, |bvid| self.first_favorite_part(bvid))?;
-        let mut next = self.session.clone();
-        next.replace_track(entry_id, resolved.clone());
-        self.persist_with_progress(&next, Some(self.resume_ms))?;
-        self.session = next;
-        self.store.remember_first_part(&resolved.bvid, resolved.cid);
-        Ok(resolved)
+    pub fn play_favorites_from(&mut self, provider: &str) -> Result<(QueueSnapshot, PlaybackView), Error> {
+        let tracks = self.favorites()?.into_iter().filter(|row| provider.is_empty() || row.key.provider == provider)
+            .map(|row| self.resolve_favorite(row)).collect();
+        self.enqueue_and_play(tracks)
     }
 
-    fn first_favorite_part(&self, bvid: &str) -> Result<u64, Error> {
-        #[cfg(test)]
-        if let Some(resolve) = self.first_part_fixture { return resolve(bvid); }
-        let (_, parts) = self.video_parts(bvid)?;
-        Ok(source::pick_part(&parts, 1)?.cid)
-    }
-
-    fn resolve_favorite(mut row: Track, resolve_first: impl FnOnce(&str) -> Result<u64, Error>) -> Result<Track, Error> {
-        if !crate::input::is_bvid(&row.bvid) { return Err(Error::InvalidInput); }
-        if row.cid == 0 {
-            row.cid = resolve_first(&row.bvid)?;
-            if row.cid == 0 { return Err(Error::NoPart); }
+    /// 历史上未指定分 P 的收藏（`BV:0`）：有第一 P 缓存就落到具体分 P；没有则原样保留，
+    /// 播放时再由 B 站插件解析（见 `BilibiliProvider::resolve` 的 `refined`），解析不了就如实报错。
+    fn resolve_favorite(&self, row: Track) -> Track {
+        let Some((bvid, 0)) = bilibili::episode(&row.key) else { return row };
+        match self.first_part_of(&bvid).filter(|cid| *cid != 0) {
+            Some(cid) => Track { key: TrackKey::new(provider::ids::BILIBILI, bilibili::episode_id(&bvid, cid)), ..row },
+            None => row,
         }
-        Ok(row)
+    }
+
+    /// 第一 P 的 CID：优先本地缓存；测试里用注入的解析器。
+    fn first_part_of(&self, bvid: &str) -> Option<u64> {
+        #[cfg(test)]
+        if let Some(resolve) = self.first_part_fixture { return resolve(bvid).ok(); }
+        self.store.first_part(bvid)
     }
 
     fn enqueue_and_play(&mut self, tracks: Vec<Track>) -> Result<(QueueSnapshot, PlaybackView), Error> {
@@ -861,21 +1000,25 @@ impl Engine {
 }
 
 /// 放弃自动恢复时给用户的提示。不展示 FFmpeg 或 HTTP 的原始错误文本。
-/// 放弃自动恢复时给用户看的提示。`refresh` 是刷新播放地址本身失败的原因。
-fn give_up_message(kind: FailureKind, outcome: &crate::media::Outcome, refresh: Option<&Error>) -> &'static str {
+/// `refresh` 是刷新播放地址本身失败的原因。
+fn give_up_message(kind: FailureKind, outcome: &crate::media::Outcome, refresh: Option<&Error>) -> String {
     if let Some(error) = refresh {
-        // 刷新本身失败时保留真实原因：权限问题不能说成网络异常。
+        // 刷新本身失败时保留真实原因：权限、登录、来源关闭都不能说成网络异常。
         return match error {
-            Error::Network(_) => "网络异常，点击播放重试",
-            Error::Platform(-403, _) => "当前音频暂无播放权限",
-            _ => "音源暂不可用，请重试",
+            Error::Network(_) => "网络异常，点击播放重试".into(),
+            Error::Platform(-403, _) => "当前音频暂无播放权限".into(),
+            Error::PermissionDenied => Error::PermissionDenied.user_message(),
+            Error::PreviewOnly => Error::PreviewOnly.user_message(),
+            Error::LoginRequired(_) | Error::LoginExpired(_) | Error::ProviderDisabled(_) => error.user_message(),
+            Error::Unsupported(_) => error.user_message(),
+            _ => "音源暂不可用，请重试".into(),
         };
     }
     match kind {
-        FailureKind::AccessDenied => "当前音频暂无播放权限",
-        FailureKind::Format => "暂不支持该音频格式",
-        _ if network_trouble(kind, outcome) || kind == FailureKind::Network => "网络异常，点击播放重试",
-        _ => "音源暂不可用，请重试",
+        FailureKind::AccessDenied => "当前音频暂无播放权限".into(),
+        FailureKind::Format => "暂不支持该音频格式".into(),
+        _ if network_trouble(kind, outcome) || kind == FailureKind::Network => "网络异常，点击播放重试".into(),
+        _ => "音源暂不可用，请重试".into(),
     }
 }
 
@@ -921,15 +1064,29 @@ mod tests {
     fn state_and_playback_view_are_consistent() {
         let mut s = Session::new();
         assert_eq!(s.playback().state, PlayState::Idle);
-        let items = s.enqueue(vec![Track { bvid: "BV1".into(), cid: 1, title: "t".into(), video_title: None, artist: "a".into(), cover: String::new() }]);
+        let items = s.enqueue(vec![track(1)]);
         let intent = s.play_entry(items[0].entry_id).unwrap();
         assert!(matches!(intent, Intent::Start { .. }));
         assert_eq!(s.playback().state, PlayState::Loading);
     }
 
-    fn track(cid: u64) -> Track {
-        Track { bvid: "BV1na4y1V7so".into(), cid, title: format!("曲{cid}"), video_title: None, artist: "UP".into(), cover: String::new() }
+    fn test_engine(path: impl AsRef<std::path::Path>) -> Result<Engine, Error> {
+        let mut engine = Engine::new(path)?;
+        engine.providers.set_account(bilibili::ID, provider::AccountState::SignedIn);
+        engine.sync_sources();
+        Ok(engine)
     }
+
+    const BVID: &str = "BV1na4y1V7so";
+
+    fn track(cid: u64) -> Track {
+        Track {
+            key: TrackKey::new(provider::ids::BILIBILI, bilibili::episode_id(BVID, cid)),
+            title: format!("曲{cid}"), artist: "UP".into(), cover: String::new(), album: None, duration_ms: None,
+        }
+    }
+    /// 条目的 B 站 CID，便于按分 P 断言。
+    fn cid(track: &Track) -> u64 { bilibili::episode(&track.key).map_or(0, |(_, cid)| cid) }
 
     /// 一条音轨的候选地址（按优先级）。
     fn audio(id: u64, urls: &[&str]) -> AudioTrack {
@@ -954,7 +1111,7 @@ mod tests {
     #[test]
     fn enqueue_and_play_preserves_duplicate_identity_even_when_audio_fails() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(Err(Error::NoAudio));
         let (queue, playback) = engine.enqueue_and_play(vec![track(1), track(1)]).unwrap();
         assert_eq!(queue.duplicate_count, 1);
@@ -966,24 +1123,96 @@ mod tests {
     }
 
     #[test]
-    fn play_favorite_uses_exact_part_and_reuses_matching_entry() {
+    fn signed_out_import_does_not_modify_queue_or_contact_a_provider() {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = Engine::new(dir.path()).unwrap();
+        assert!(matches!(engine.open(BVID), Err(Error::LoginRequired(_))));
+        assert!(matches!(engine.open("https://music.163.com/song?id=42"), Err(Error::Unsupported(_))));
+        assert!(matches!(engine.open("https://y.qq.com/n/ryqq/songDetail/test"), Err(Error::Unsupported(_))));
+        assert!(engine.store.restore().unwrap().queue.is_empty());
+    }
+
+    #[test]
+    fn stale_ready_does_not_record_the_new_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
+        engine.audio_fixture = Some(single("https://cdn.bilivideo.com/test.m4s"));
+        let queue = engine.enqueue(vec![track(1), track(2)]).unwrap().queue;
+        let old = engine.play(queue[0].entry_id).unwrap();
+        let new = engine.next().unwrap();
+        engine.ready(old.session).unwrap();
+        assert!(engine.recent(5).unwrap().is_empty());
+        engine.ready(new.session).unwrap();
+        assert_eq!(engine.recent(5).unwrap(), vec![track(2)]);
+    }
+
+    #[test]
+    fn hidden_sources_keep_queue_positions_and_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
+        engine.audio_fixture = Some(single("https://cdn.bilivideo.com/test.m4s"));
+        let unavailable = Track { key: TrackKey::new("qqmusic", "42"), ..track(3) };
+        let rows = engine.enqueue(vec![track(1), unavailable, track(2)]).unwrap().queue;
+        assert_eq!(rows.len(), 2);
+        engine.play(rows[0].entry_id).unwrap();
+        let next = engine.next().unwrap();
+        assert_eq!(next.entry_id, Some(rows[1].entry_id));
+        engine.ready(next.session).unwrap();
+        engine.set_progress(next.session, 4578).unwrap();
+        let before = engine.store.restore().unwrap();
+        engine.set_provider_enabled(bilibili::ID, false).unwrap();
+        assert!(engine.queue().unwrap().is_empty());
+        assert!(engine.playback().unwrap().track.is_none());
+        assert!(engine.token.is_none());
+        engine.set_provider_enabled(bilibili::ID, true).unwrap();
+        assert_eq!(engine.queue().unwrap(), rows);
+        assert_eq!(engine.store.restore().unwrap(), before);
+        assert_eq!(engine.play(rows[1].entry_id).unwrap().resume_ms, 4578);
+    }
+
+    #[test]
+    fn catalog_switch_seek_and_sign_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
+        for id in ["qqmusic", "netease"] {
+            engine.providers.set_account(id, provider::AccountState::SignedIn);
+        }
+        engine.sync_sources();
+        engine.audio_fixture = Some(single("https://local.invalid/fixture.mp3"));
+        let qq = Track { key: TrackKey::new("qqmusic", "mid42"), ..track(1) };
+        let cloud = Track { key: TrackKey::new("netease", "42"), ..track(2) };
+        let (_, first) = engine.play_songs(vec![qq.clone(), cloud.clone()]).unwrap();
+        engine.ready(first.session).unwrap();
+        engine.set_progress(first.session, 3800).unwrap();
+        let (_, second) = engine.play_songs(vec![cloud.clone()]).unwrap();
+        assert_eq!(second.track.as_ref(), Some(&cloud));
+        assert_eq!(engine.previous().unwrap().track, Some(qq));
+        assert_eq!(engine.next().unwrap().track, Some(cloud));
+        engine.providers.set_account("netease", provider::AccountState::SignedOut);
+        engine.sync_sources();
+        assert!(engine.token.is_none());
+        assert_eq!(engine.queue().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn play_favorite_uses_exact_part_and_reuses_matching_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(single("https://cdn.bilivideo.com/test.m4s"));
         engine.add_favorite(&track(1)).unwrap();
         engine.add_favorite(&track(2)).unwrap();
         engine.enqueue(vec![track(1)]).unwrap();
-        let (_, first) = engine.play_favorite(&track(2).bvid, 2).unwrap();
-        assert_eq!(first.track.unwrap().cid, 2);
-        let (queue, again) = engine.play_favorite(&track(2).bvid, 2).unwrap();
+        let (_, first) = engine.play_favorite(&track(2).key).unwrap();
+        assert_eq!(cid(&first.track.unwrap()), 2);
+        let (queue, again) = engine.play_favorite(&track(2).key).unwrap();
         assert_eq!(again.entry_id, first.entry_id);
-        assert_eq!(queue.queue.iter().map(|item| item.track.cid).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(queue.queue.iter().map(|item| cid(&item.track)).collect::<Vec<_>>(), vec![1, 2]);
     }
 
     #[test]
     fn play_all_favorites_resolves_legacy_and_commits_queue_in_order_or_not_at_all() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(single("https://cdn.bilivideo.com/test.m4s"));
         let old = engine.enqueue(vec![track(9)]).unwrap().queue[0].entry_id;
         let before = engine.play(old).unwrap();
@@ -992,13 +1221,14 @@ mod tests {
         let saved = engine.store.restore().unwrap();
         let token = engine.token;
         engine.add_favorite(&track(0)).unwrap();
-        engine.add_favorite(&Track { bvid: "BV0000000001".into(), ..track(0) }).unwrap();
+        engine.add_favorite(&Track { key: TrackKey::new(provider::ids::BILIBILI, "BV0000000001:0"), ..track(0) }).unwrap();
         engine.add_favorite(&track(2)).unwrap();
         engine.add_favorite(&track(7)).unwrap();
-        engine.first_part_fixture = Some(|bvid| if bvid == track(0).bvid { Ok(1) } else { Err(Error::NoPart) });
+        engine.first_part_fixture = Some(|bvid| if bvid == BVID { Ok(1) } else { Err(Error::NoPart) });
         // Abort after rows for the old queue and earlier favorites have already been inserted.
         engine.store.conn().execute_batch("CREATE TRIGGER deny_final_favorite BEFORE INSERT ON queue_items
-            WHEN NEW.cid = 7 BEGIN SELECT RAISE(ABORT, 'deny final favorite'); END;").unwrap();
+            WHEN NEW.track_id = (SELECT id FROM tracks WHERE provider_id = 'bilibili' AND source_id = 'BV1na4y1V7so:7')
+            BEGIN SELECT RAISE(ABORT, 'deny final favorite'); END;").unwrap();
         assert!(engine.play_all_favorites().is_err());
         assert_eq!(engine.store.restore().unwrap(), saved);
         assert_eq!(engine.queue().unwrap().len(), 1);
@@ -1006,22 +1236,22 @@ mod tests {
         assert_eq!(engine.playback().unwrap().session, before.session);
         engine.store.conn().execute_batch("DROP TRIGGER deny_final_favorite;").unwrap();
         let (result, playback) = engine.play_all_favorites().unwrap();
-        assert_eq!(result.queue.iter().map(|item| item.track.cid).collect::<Vec<_>>(), vec![9, 1, 0, 2, 7]);
+        assert_eq!(result.queue.iter().map(|item| cid(&item.track)).collect::<Vec<_>>(), vec![9, 1, 0, 2, 7]);
         assert_eq!(playback.entry_id, Some(result.queue[1].entry_id));
-        assert_eq!(playback.track.unwrap().cid, 1);
+        assert_eq!(cid(&playback.track.unwrap()), 1);
         let saved = engine.store.restore().unwrap();
         assert_eq!((saved.current_index, saved.progress_ms), (Some(1), 0));
         let next = engine.ended(playback.session).unwrap();
         assert_eq!(next.state, PlayState::Failed);
         assert!(!next.message.is_empty());
-        assert_eq!(engine.next().unwrap().track.unwrap().cid, 2);
+        assert_eq!(cid(&engine.next().unwrap().track.unwrap()), 2);
     }
 
     /// 队列快照永远是完整队列（不返回增量），移除当前携带 stop + clear。
     #[test]
     fn remove_current_returns_full_snapshot_with_stop() {
         let dir = std::env::temp_dir().join(format!("musea-engine-test-{}", Uuid::new_v4()));
-        let mut engine = Engine::new(&dir).unwrap();
+        let mut engine = test_engine(&dir).unwrap();
         // 直接通过恢复注入两首，避免依赖网络 open
         {
             let mut s = engine.session.clone();
@@ -1044,7 +1274,7 @@ mod tests {
     fn restore_keeps_duplicate_position_progress_and_volume() {
         let dir = std::env::temp_dir().join(format!("musea-engine-restore-{}", Uuid::new_v4()));
         {
-            let mut engine = Engine::new(&dir).unwrap();
+            let mut engine = test_engine(&dir).unwrap();
             let mut s = engine.session.clone();
             s.restore(vec![track(7), track(7)], Some(1), 3, 1);
             engine.persist(&s).unwrap();
@@ -1053,7 +1283,7 @@ mod tests {
             engine.core_store().set_progress(42000).unwrap();
             engine.set_volume(0.42).unwrap();
         }
-        let mut engine = Engine::new(&dir).unwrap();
+        let mut engine = test_engine(&dir).unwrap();
         engine.audio_fixture = Some(single("https://cdn.bilivideo.com/test.m4s"));
         assert_eq!(engine.queue().unwrap().len(), 2);
         let pb = engine.playback().unwrap();
@@ -1070,7 +1300,7 @@ mod tests {
     fn repeat_one_persists_and_restarts_at_zero() {
         let dir = tempfile::tempdir().unwrap();
         {
-            let mut engine = Engine::new(dir.path()).unwrap();
+            let mut engine = test_engine(dir.path()).unwrap();
             let queue = engine.enqueue(vec![track(1)]).unwrap().queue;
             engine.audio_fixture = Some(single("https://cdn.bilivideo.com/test.m4s"));
             let playing = engine.play(queue[0].entry_id).unwrap();
@@ -1082,7 +1312,7 @@ mod tests {
             assert_ne!(repeated.session, playing.session);
             assert_eq!(repeated.resume_ms, 0);
         }
-        assert_eq!(Engine::new(dir.path()).unwrap().play_order(), PlayOrder::RepeatOne);
+        assert_eq!(test_engine(dir.path()).unwrap().play_order(), PlayOrder::RepeatOne);
     }
 
     #[test]
@@ -1090,7 +1320,7 @@ mod tests {
         for resolve_fails in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             {
-                let mut engine = Engine::new(dir.path()).unwrap();
+                let mut engine = test_engine(dir.path()).unwrap();
                 let ids = engine.session.enqueue(vec![track(1), track(2)]);
                 engine.persist(&engine.session).unwrap();
                 let playlist = engine.save_playlist("其他曲目").unwrap();
@@ -1108,8 +1338,8 @@ mod tests {
                 let saved = engine.core_store().restore().unwrap();
                 assert_eq!((saved.current_index, saved.progress_ms), (Some(1), 0));
             }
-            let engine = Engine::new(dir.path()).unwrap();
-            assert_eq!(engine.playback().unwrap().track.unwrap().cid, 2);
+            let engine = test_engine(dir.path()).unwrap();
+            assert_eq!(cid(&engine.playback().unwrap().track.unwrap()), 2);
             assert_eq!(engine.resume_ms, 0);
         }
     }
@@ -1117,7 +1347,7 @@ mod tests {
     #[test]
     fn failed_switch_write_keeps_previous_playback_and_route() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         let ids = engine.session.enqueue(vec![track(1), track(2)]);
         engine.persist(&engine.session).unwrap();
         engine.audio_fixture = Some(single("https://cdn.bilivideo.com/test.m4s"));
@@ -1132,7 +1362,7 @@ mod tests {
     #[test]
     fn load_playlist_rolls_back_memory_on_write_failure() {
         let dir = std::env::temp_dir().join(format!("musea-engine-loadfail-{}", Uuid::new_v4()));
-        let mut engine = Engine::new(&dir).unwrap();
+        let mut engine = test_engine(&dir).unwrap();
         {
             let mut s = engine.session.clone();
             s.restore(vec![track(1), track(2)], None, 3, 1);
@@ -1153,7 +1383,7 @@ mod tests {
     #[test]
     fn remove_rolls_back_on_write_failure() {
         let dir = std::env::temp_dir().join(format!("musea-engine-removefail-{}", Uuid::new_v4()));
-        let mut engine = Engine::new(&dir).unwrap();
+        let mut engine = test_engine(&dir).unwrap();
         {
             let mut s = engine.session.clone();
             s.restore(vec![track(1), track(2)], Some(0), 3, 1);
@@ -1171,7 +1401,7 @@ mod tests {
     #[test]
     fn deduplicating_queue_keeps_active_entry_source_and_progress() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         let mut same_title = track(2);
         same_title.title = track(1).title;
         engine.session.enqueue(vec![track(1), same_title, track(1), track(3), track(3)]);
@@ -1200,7 +1430,7 @@ mod tests {
         assert_eq!(engine.queue_snapshot().unwrap().queue.len(), 3);
         drop(engine);
 
-        let restored = Engine::new(dir.path()).unwrap();
+        let restored = test_engine(dir.path()).unwrap();
         assert_eq!(restored.session.current_index(), Some(1));
         assert_eq!(restored.resume_ms, 42000);
     }
@@ -1209,7 +1439,7 @@ mod tests {
     #[test]
     fn failure_recovers_same_entry_with_new_session_and_keeps_progress() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(Ok(vec![audio(30216, &["https://cdn.bilivideo.com/a.m4s", "https://cdn.bilivideo.com/b.m4s"])]));
         let queue = engine.enqueue(vec![track(1), track(2)]).unwrap().queue;
         let first = engine.play(queue[0].entry_id).unwrap();
@@ -1237,7 +1467,7 @@ mod tests {
     #[test]
     fn recovery_is_bounded_then_manual_retry_starts_a_new_round() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(single("https://cdn.bilivideo.com/test.m4s"));
         let queue = engine.enqueue(vec![track(1), track(2)]).unwrap().queue;
         let mut session = engine.play(queue[0].entry_id).unwrap().session;
@@ -1269,7 +1499,7 @@ mod tests {
     #[test]
     fn access_denied_and_format_errors_avoid_pointless_retries() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(single("https://cdn.bilivideo.com/test.m4s"));
         let queue = engine.enqueue(vec![track(1)]).unwrap().queue;
         let first = engine.play(queue[0].entry_id).unwrap();
@@ -1299,7 +1529,7 @@ mod tests {
         let c = cdn.block_on(node(data.clone(), None, |hit, _| if hit == 1 { Reply::File } else { Reply::Status(500) }));
         let d = cdn.block_on(node(data.clone(), None, |hit, _| if hit == 1 { Reply::File } else { Reply::Status(403) }));
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(Ok(vec![
             audio(1, &[a.url().as_str(), b.url().as_str()]),
             audio(2, &[c.url().as_str()]),
@@ -1344,7 +1574,7 @@ mod tests {
         // 每次响应都只发一半：代理续传两次后放弃，但节点并未返回错误状态。
         let a = cdn.block_on(node(data.clone(), None, |_, _| Reply::Truncate(100)));
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(single(a.url().as_str()));
         let queue = engine.enqueue(vec![track(1)]).unwrap().queue;
         let first = engine.play(queue[0].entry_id).unwrap();
@@ -1364,7 +1594,7 @@ mod tests {
         let cdn = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let a = cdn.block_on(node(Vec::new(), None, |_, _| Reply::Status(403)));
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(single(a.url().as_str()));
         engine.refresh_fixture = Some(Err(Error::Network("timeout".into())));
         let queue = engine.enqueue(vec![track(1)]).unwrap().queue;
@@ -1384,7 +1614,7 @@ mod tests {
         // 奇数次命中发一半就断开，偶数次命中拒绝续传：数据流每次都会异常终止。
         let a = cdn.block_on(node(data.clone(), None, |hit, _| if hit % 2 == 1 { Reply::Truncate(100) } else { Reply::Status(500) }));
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(single(a.url().as_str()));
         // 节点先断流又拒绝续传，会被记为失败地址；刷新后接口返回同一节点上重新签名的地址，才重新尝试。
         let resigned = format!("{}?deadline=2", a.url());
@@ -1416,7 +1646,7 @@ mod tests {
     #[test]
     fn switching_songs_during_recovery_discards_late_results() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(single("https://cdn.bilivideo.com/test.m4s"));
         let queue = engine.enqueue(vec![track(1), track(2)]).unwrap().queue;
         let first = engine.play(queue[0].entry_id).unwrap();
@@ -1437,7 +1667,7 @@ mod tests {
     #[test]
     fn healthy_playback_resets_recovery_budget() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.healthy_reset_after = Some(Duration::from_secs(3600));
         engine.audio_fixture = Some(single("https://cdn.bilivideo.com/test.m4s"));
         let queue = engine.enqueue(vec![track(1)]).unwrap().queue;
@@ -1460,7 +1690,7 @@ mod tests {
     #[test]
     fn removing_current_entry_during_recovery_stops_cleanly() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(single("https://cdn.bilivideo.com/test.m4s"));
         let queue = engine.enqueue(vec![track(1), track(2)]).unwrap().queue;
         let first = engine.play(queue[0].entry_id).unwrap();
@@ -1477,7 +1707,7 @@ mod tests {
     #[test]
     fn recovery_settles_when_ready_even_if_the_user_stays_paused() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(single("https://cdn.bilivideo.com/test.m4s"));
         let queue = engine.enqueue(vec![track(1)]).unwrap().queue;
         let first = engine.play(queue[0].entry_id).unwrap();
@@ -1502,7 +1732,7 @@ mod tests {
     #[test]
     fn recovery_seek_survives_another_load_failure_but_stale_samples_do_not() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(single("https://cdn.bilivideo.com/test.m4s"));
         let entry = engine.enqueue(vec![track(1)]).unwrap().queue[0].entry_id;
         let first = engine.play(entry).unwrap();
@@ -1522,7 +1752,7 @@ mod tests {
     #[test]
     fn zero_position_is_a_valid_resume_point() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(single("https://cdn.bilivideo.com/test.m4s"));
         let queue = engine.enqueue(vec![track(1)]).unwrap().queue;
         let first = engine.play(queue[0].entry_id).unwrap();
@@ -1538,7 +1768,7 @@ mod tests {
     #[test]
     fn healthy_playback_must_be_continuous_across_recoveries() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.healthy_reset_after = Some(Duration::from_secs(10));
         engine.audio_fixture = Some(single("https://cdn.bilivideo.com/test.m4s"));
         let queue = engine.enqueue(vec![track(1)]).unwrap().queue;
@@ -1591,7 +1821,7 @@ mod tests {
         // b 第一次正常，之后一律拒绝：就绪后的请求在两个节点上都失败。
         let b = cdn.block_on(node(data, None, |hit, _| if hit == 1 { Reply::File } else { Reply::Status(500) }));
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(Ok(vec![audio(1, &[closed_port().as_str(), b.url().as_str()])]));
         let queue = engine.enqueue(vec![track(1)]).unwrap().queue;
         let mut session = engine.play(queue[0].entry_id).unwrap().session;
@@ -1619,7 +1849,7 @@ mod tests {
     #[test]
     fn user_action_after_failure_skips_auto_recovery() {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(single("https://cdn.bilivideo.com/test.m4s"));
         let queue = engine.enqueue(vec![track(1)]).unwrap().queue;
         let first = engine.play(queue[0].entry_id).unwrap();
@@ -1638,7 +1868,7 @@ mod tests {
     #[test]
     fn cancellable_wait_returns_promptly_when_the_user_acts() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::new(dir.path()).unwrap();
+        let engine = test_engine(dir.path()).unwrap();
         let counter = std::sync::Arc::new(AtomicU64::new(0));
         let cancel = counter.clone();
         let request = async move {
@@ -1661,7 +1891,7 @@ mod tests {
         let data = crate::media::mock_cdn::sample(1024);
         let a = cdn.block_on(node(data, None, |hit, _| if hit % 2 == 1 { Reply::Truncate(100) } else { Reply::Status(500) }));
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(single(a.url().as_str()));
         engine.refresh_fixture = Some(single(a.url().as_str()));
         let queue = engine.enqueue(vec![track(1)]).unwrap().queue;
@@ -1682,7 +1912,7 @@ mod tests {
         let cdn = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let a = cdn.block_on(node(Vec::new(), None, |_, _| Reply::Status(403)));
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(dir.path()).unwrap();
+        let mut engine = test_engine(dir.path()).unwrap();
         engine.audio_fixture = Some(single(a.url().as_str()));
         let queue = engine.enqueue(vec![track(1)]).unwrap().queue;
         let mut session = engine.play(queue[0].entry_id).unwrap().session;

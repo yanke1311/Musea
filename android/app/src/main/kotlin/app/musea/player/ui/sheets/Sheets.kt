@@ -22,6 +22,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import app.musea.player.core.MuseaCore
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -79,6 +81,8 @@ fun AppSheet(sheet: Sheet) {
         Sheet.Settings -> MuseaSheet(LocalDismissSheet.current) { SettingsSheet() }
         Sheet.Update -> MuseaSheet(LocalDismissSheet.current) { UpdateSheet() }
         Sheet.Login -> LoginSheet()
+        is Sheet.PlatformLogin -> androidx.compose.runtime.key(sheet.provider) { LoginSheet(sheet.provider) }
+        is Sheet.Videos -> VideoChoices(sheet)
         is Sheet.Comments -> CommentsSheet(sheet.bvid)
     }
 }
@@ -139,9 +143,7 @@ private fun PartsSheet(bvid: String) {
         val current = episode
         when {
             current == null && failed -> StateCard(MuseaIcons.Repeat, "加载失败", "拿不到这个视频的分 P 信息，请检查网络后重试。", "重新加载", onAction = { attempt++ })
-            current == null -> Box(Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) {
-                Text("正在读取…", style = textStyle(13, 400, color = Ink.Sub))
-            }
+            current == null -> app.musea.player.ui.components.LoadingRows(4)
             else -> {
                 Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Cover(current.cover, Modifier.size(46.dp), shape = RoundedCornerShape(10.dp))
@@ -321,13 +323,42 @@ private val SleepOptions = listOf(0, 15, 30, 60)
 
 @Composable
 private fun SettingsSheet() {
+    val context = LocalContext.current.applicationContext
     val prefs = LocalPrefs.current
     val state = LocalPlayerState.current
     val engine = LocalEngine.current
     val scope = rememberCoroutineScope()
 
+    val providers by MuseaCore.providers.collectAsState()
+    val profiles by MuseaCore.profiles.collectAsState()
+    val preferred by MuseaCore.preferred.collectAsState()
+    val mode by MuseaCore.curatedMode.collectAsState()
+    val actions = LocalActions.current
     LazyColumn(Modifier.heightIn(max = 520.dp), contentPadding = PaddingValues(bottom = 6.dp)) {
         item(key = "head") { SheetHeader("设置") }
+        item { GroupLabel("音源插件与账号") }
+        providers.forEach { plugin ->
+            item(key = plugin.id) {
+                SettingRow(plugin.name, listOf("停用", "启用"), if (plugin.enabled) 1 else 0) {
+                    engine.enableProvider(plugin.id, it == 1)
+                }
+                if (plugin.enabled) {
+                    val name = profiles[plugin.id]?.name
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (plugin.signedIn) (name ?: plugin.name) + " · 账号管理 ›" else "扫码登录 ›",
+                            style = textStyle(13, 500, color = LocalPalette.current.deep),
+                            modifier = Modifier.weight(1f).plainClickable { actions.openSheet(Sheet.PlatformLogin(plugin.id)) }.padding(vertical = 12.dp))
+                        if (plugin.signedIn) Text(if (plugin.id == preferred) "主显示账号" else "设为主显示",
+                            style = textStyle(12, color = Ink.Sub),
+                            modifier = Modifier.plainClickable { scope.launch { MuseaCore.prefer(plugin.id) } }.padding(vertical = 10.dp))
+                    }
+                }
+            }
+        }
+        item {
+            val modes = listOf("light", "fallback", "off")
+            SettingRow("内置精品", listOf("少量", "补缺", "关闭"), modes.indexOf(mode).coerceAtLeast(0)) { engine.setCuratedMode(modes[it]) }
+        }
 
         item(key = "g-play") { GroupLabel("播放") }
         item(key = "order") {
@@ -339,7 +370,9 @@ private fun SettingsSheet() {
             }
         }
 
-        item(key = "g-lyric") { GroupLabel("AI 字幕") }
+        item(key = "g-lyric") { GroupLabel("歌词与字幕") }
+        item { SettingRow("B 站 AI / CC 字幕", listOf("关闭","开启"), if(prefs.subtitles) 1 else 0) { scope.launch { Settings.setSubtitles(it==1) } } }
+        item { SettingRow("显示译文", listOf("关闭","开启"), if(prefs.translations) 1 else 0) { scope.launch { Settings.setTranslations(it==1) } } }
         item(key = "lyric-size") {
             StepRow("歌词字号", "${prefs.lyricSize} px") { delta -> scope.launch { Settings.setLyricSize(prefs.lyricSize + delta) } }
         }
@@ -354,6 +387,16 @@ private fun SettingsSheet() {
         item(key = "dense") { SettingRow("曲目列表", listOf("舒展", "紧凑"), if (prefs.dense) 1 else 0) { scope.launch { Settings.setDense(it == 1) } } }
         item(key = "motion") { SettingRow("减少动效", listOf("关闭", "开启"), if (prefs.reduceMotion) 1 else 0) { scope.launch { Settings.setReduceMotion(it == 1) } } }
 
+        item { GroupLabel("缓存") }
+        item {
+            Text("清理推荐和封面缓存", style = textStyle(14, 500, color = LocalPalette.current.deep),
+                modifier = Modifier.fillMaxWidth().plainClickable {
+                    scope.launch {
+                        val ok = runCatching { MuseaCore.clearCache(context) }.isSuccess
+                        actions.toast(if (ok) "缓存已清理，歌单与账号已保留" else "缓存清理失败")
+                    }
+                }.padding(horizontal = 20.dp, vertical = 14.dp))
+        }
         item(key = "about") { GroupLabel("关于") }
         item(key = "updates") { UpdateRow() }
     }

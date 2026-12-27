@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -105,14 +107,14 @@ fun PlayerScreen(shown: Boolean, contentVisible: Boolean, onClose: () -> Unit, m
         Box(modifier.fillMaxSize().background(Ink.PlayerBg))
         return
     }
-    var lyrics by rememberSaveable { mutableStateOf(false) }
+    var lyrics by rememberSaveable(track.key) { mutableStateOf(false) }
     var retry by remember { mutableStateOf(0) }
     val captions = if (contentVisible) rememberLyrics(track, retry) else Lyrics()
     val progress = if (contentVisible) engine.progress.collectAsStateWithLifecycle()
         else remember(track) { mutableStateOf(engine.progress.value) }
     val offset = (app.musea.player.ui.LocalPrefs.current.lyricOffset * 1000).toLong()
     val active by remember(captions, offset, progress) {
-        androidx.compose.runtime.derivedStateOf { captions.lines.activeAt(progress.value.positionMs + offset) }
+        androidx.compose.runtime.derivedStateOf { captions.lines.activeAt(progress.value.positionMs - offset) }
     }
     val scope = rememberCoroutineScope()
     val dismissAt = with(LocalDensity.current) { 150.dp.toPx() }
@@ -163,6 +165,7 @@ fun PlayerScreen(shown: Boolean, contentVisible: Boolean, onClose: () -> Unit, m
             },
     ) {
         val reduced = app.musea.player.ui.LocalPrefs.current.reduceMotion
+        val landscapeVideo = track.isMv && maxWidth > maxHeight
         Crossfade(track.cover, animationSpec = tween(if (reduced) 0 else 280), label = "backdrop") { Backdrop(it) }
 
         if (lyrics) Box(Modifier.fillMaxSize().drawWithCache {
@@ -189,11 +192,23 @@ fun PlayerScreen(shown: Boolean, contentVisible: Boolean, onClose: () -> Unit, m
         val bottomSpace = maxOf(29.dp, maxHeight * 0.044f)
         val partLabel = state.now.partLabel
 
+        if (landscapeVideo) {
+            Box(Modifier.fillMaxSize().background(Color.Black)) {
+                if (shown) EmbeddedVideo(track.key)
+                Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().navigationBarsPadding()
+                    .background(Color(0x66000000)).padding(horizontal = 26.dp, vertical = 6.dp)) {
+                    Timeline(true, progress)
+                    Controls(state, 48.dp)
+                }
+                GlyphBtn(MuseaIcons.Down, Color.White, Modifier.statusBarsPadding(), onClick = onClose)
+            }
+            return@BoxWithConstraints
+        }
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
             PlayerBar(
                 track = track,
                 onBack = { if (lyrics) lyrics = false else onClose() },
-                onInfo = { actions.openSheet(Sheet.Parts(track.bvid)) },
+                onInfo = { actions.openSheet(if (track.bvid.isNotEmpty()) Sheet.Parts(track.bvid) else Sheet.Videos(track.key, track.up.substringBefore(" / ") + " " + track.name.substringBefore("("))) },
             )
             Crossfade(lyrics, Modifier.weight(1f), tween(if (reduced) 0 else 190), label = "lyrics") { showLyrics ->
                 if (showLyrics) {
@@ -209,7 +224,7 @@ fun PlayerScreen(shown: Boolean, contentVisible: Boolean, onClose: () -> Unit, m
                     )
                 } else {
                     // 封面、留白和歌曲信息共用点击区域，内部按钮优先处理自己的点击。
-                    Column(Modifier.fillMaxSize().plainClickable { lyrics = true }) {
+                    Column(Modifier.fillMaxSize().plainClickable(enabled = !track.isMv) { lyrics = true }) {
                         Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
                             CoverStage(track, shown)
                         }
@@ -318,7 +333,7 @@ private fun PlayerBar(track: TrackInfo, onBack: () -> Unit, onInfo: () -> Unit) 
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(MuseaIcons.Parts, null, tint = tone, modifier = Modifier.size(15.dp))
-            val label = if (track.isPart) "选集" else "视频信息"
+            val label = if (track.bvid.isBlank()) app.musea.player.core.providerName(track.provider) + " · 相关视频" else if (track.isPart) "选集" else "视频信息"
             Text(label, style = textStyle(13, 500, color = tone), modifier = Modifier.padding(start = 6.dp))
         }
         GlyphBtn(MuseaIcons.More, Ink.PlayerText, iconSize = 22.dp, width = 44.dp, height = 44.dp, onClick = onInfo)
@@ -329,7 +344,7 @@ private fun PlayerBar(track: TrackInfo, onBack: () -> Unit, onInfo: () -> Unit) 
 @Composable
 private fun CoverStage(track: TrackInfo, shown: Boolean) {
     val shared = LocalSharedScope.current
-    var preview by remember(track.bvid, track.cid, shown) { mutableStateOf(false) }
+    var preview by remember(track.key, shown) { mutableStateOf(track.isMv && shown) }
     BackHandler(enabled = preview) { preview = false }
     val reduced = app.musea.player.ui.LocalPrefs.current.reduceMotion
     val coverModifier = if (shared != null) {
@@ -368,8 +383,10 @@ private fun CoverStage(track: TrackInfo, shown: Boolean) {
                     },
             )
         }
-        if (preview) Preview(track) { preview = false }
-        Row(
+        if (preview && shown) {
+            if (track.isMv) EmbeddedVideo(track.key) else Preview(track) { preview = false }
+        }
+        if (track.isMv || track.bvid.isNotEmpty()) Row(
             Modifier
                 .align(Alignment.BottomEnd)
                 .offset(x = -maxWidth * 0.07f, y = -maxHeight * 0.09f)
@@ -382,7 +399,7 @@ private fun CoverStage(track: TrackInfo, shown: Boolean) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(MuseaIcons.Video, null, tint = Color.White, modifier = Modifier.size(16.dp))
-            Text(if (preview) "封面" else "原视频", style = textStyle(12, 400, color = Color.White), modifier = Modifier.padding(start = 6.dp))
+            Text(if (preview) "封面" else if (track.isMv) "视频" else "原视频", style = textStyle(12, 400, color = Color.White), modifier = Modifier.padding(start = 6.dp))
         }
     }
 }
@@ -395,7 +412,7 @@ private fun HeartAndComment(favorite: Boolean, onComment: () -> Unit) {
         GlyphBtn(if (favorite) MuseaIcons.HeartFilled else MuseaIcons.Heart, Ink.PlayerHeart, modifier = Modifier.favoritePulse(favorite), iconSize = 22.dp, width = 40.dp, height = 40.dp) {
             engine.toggleFavorite()
         }
-        GlyphBtn(MuseaIcons.Comment, Ink.PlayerText.copy(alpha = 0.85f), iconSize = 22.dp, width = 40.dp, height = 40.dp, onClick = onComment)
+        if (LocalPlayerState.current.now.track?.bvid?.isNotEmpty() == true) GlyphBtn(MuseaIcons.Comment, Ink.PlayerText.copy(alpha = 0.85f), iconSize = 22.dp, width = 40.dp, height = 40.dp, onClick = onComment)
     }
 }
 
@@ -423,9 +440,11 @@ private fun SongInfo(track: TrackInfo, normal: Int, long: Int, partLabel: String
                 )
                 // 「UP · 栏目 · P1 / N」：栏目名可能很长，只让它省略，前后两段保持完整。
                 val metaStyle = textStyle(14, 450, 1.35f, color = Ink.PlayerText.copy(alpha = 0.78f))
-                Row(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    app.musea.player.ui.components.SourceMark(current.provider)
+                    Spacer(Modifier.width(6.dp))
                     Text(current.upLine, style = metaStyle, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                    if (current.series.isNotBlank() && (partLabel.isBlank() || current.upLine.length + current.series.length <= 14)) {
+                    if (current.bvid.isNotEmpty() && current.series.isNotBlank() && (partLabel.isBlank() || current.upLine.length + current.series.length <= 14)) {
                         Text("　·　${current.series}", style = metaStyle, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                     }
                     if (partLabel.isNotBlank()) {
@@ -468,6 +487,7 @@ private fun Verse(state: PlayerUiState, height: Dp, captions: Lyrics, active: In
         return
     }
 
+    if (state.now.track?.isMv == true) return
     if (captions.lines.isEmpty() && !captions.login && !captions.failed && state.now.state != PlayState.LOADING) {
         Box(box, contentAlignment = Alignment.CenterStart) {
             Text(captions.message, style = textStyle(14, 400, 1.4f, color = Ink.PlayerText.copy(alpha = 0.63f)))
@@ -475,7 +495,7 @@ private fun Verse(state: PlayerUiState, height: Dp, captions: Lyrics, active: In
         return
     }
     Column(box, verticalArrangement = Arrangement.Center) {
-        Text(captions.label, style = textStyle(12, 500, spacing = 0.45f, color = Ink.PlayerText.copy(alpha = 0.63f)))
+        if (captions.label.isNotEmpty()) Text(captions.label, style = textStyle(12, 500, spacing = 0.45f, color = Ink.PlayerText.copy(alpha = 0.63f)))
         val loading = state.now.state == PlayState.LOADING
         Row(
             Modifier.padding(top = 6.dp),
@@ -548,7 +568,7 @@ private fun LyricsPane(track: TrackInfo, favorite: Boolean, captions: Lyrics, ac
             HeartAndComment(favorite, onComment = { actions.openSheet(Sheet.Comments(track.bvid)) })
         }
         Text(
-            captions.label,
+            captions.label.ifEmpty { "歌词" },
             style = textStyle(10, 400, spacing = 1f, color = Ink.PlayerText.copy(alpha = 0.6f)),
             modifier = Modifier.padding(start = 28.dp, top = 8.dp, bottom = 8.dp),
         )

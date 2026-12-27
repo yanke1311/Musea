@@ -1,437 +1,231 @@
 package app.musea.player.ui.home
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.pager.*
+import androidx.compose.foundation.shape.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.BiasAlignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.*
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.font.*
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewModelScope
-import app.musea.player.core.ArtistInfo
-import app.musea.player.core.MuseaCore
-import app.musea.player.core.Settings
-import app.musea.player.core.Video
-import app.musea.player.core.distinctVideos
-import app.musea.player.core.toVideo
-import app.musea.player.ui.LocalActions
-import app.musea.player.ui.theme.LocalPalette
-import app.musea.player.ui.LocalPlayerState
-import app.musea.player.ui.LocalPrefs
-import app.musea.player.ui.Sheet
-import app.musea.player.ui.components.Avatar
-import app.musea.player.ui.components.Cover
-import app.musea.player.ui.components.GlyphBtn
-import app.musea.player.ui.components.MoreButton
-import app.musea.player.ui.components.SectionHeader
-import app.musea.player.ui.components.StateCard
-import app.musea.player.ui.components.textStyle
-import app.musea.player.ui.components.plainClickable
-import app.musea.player.ui.components.AlbumCard
-import app.musea.player.ui.components.VideoRow
-import app.musea.player.ui.components.LocalMainVisible
-import app.musea.player.ui.components.AccountAvatar
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import app.musea.player.ui.theme.Ink
-import app.musea.player.ui.theme.MuseaIcons
-import kotlinx.coroutines.Job
+import androidx.compose.ui.unit.*
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import app.musea.player.core.*
+import app.musea.player.ui.*
+import app.musea.player.ui.components.*
+import app.musea.player.ui.theme.Ink
+import app.musea.player.ui.theme.LocalPalette
+import app.musea.player.ui.theme.MuseaIcons
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
-import java.util.Calendar
 import kotlinx.coroutines.launch
-import musea.core.starterArtists
-import musea.core.starterPicks
+import java.util.Calendar
+import musea.core.SearchItem
+import musea.core.CatalogKind
 
-data class HomeUi(
-    val picks: List<Video> = emptyList(),
-    /** 当前这一批：第一个是主推，其余进「音乐精选」。刷新不会动它，只有「换一批」才换。 */
-    val batch: List<Video> = emptyList(),
-    /** 以正在播放或主推为种子查到的相关视频。 */
-    val related: List<Video> = emptyList(),
-    val relatedSeedTitle: String = "",
-    val artists: List<ArtistInfo> = emptyList(),
-    val group: Int = 0,
-    val failed: Boolean = false,
-)
-
-class HomeViewModel : ViewModel() {
-    private val _ui = MutableStateFlow(HomeUi())
-    val ui: StateFlow<HomeUi> = _ui.asStateFlow()
-
-    private var starter: List<Video> = emptyList()
-    private var bundledIds: Set<String> = emptySet()
-    /** 最近展示过的 bvid，越靠后越新。 */
-    private var recent: List<String> = emptyList()
-    private var heroes = emptyList<String>()
-    private var lastShown = 0L
-    private var leftAt: Long? = null
-    private var relatedUpdatedAt: Long? = null
-    private var favoriteIds = emptyList<String>()
-    private var artistJob: Job? = null
-    private var playing: Pair<String, String>? = null
-    private var lastPlayed: Pair<String, String>? = null
-    private var favorite: Pair<String, String>? = null
-    private var initialized = false
-    private var replacePlaceholder = true
-    private var relatedJob: Job? = null
-    private var inFlight: Job? = null
-    private var relatedSeed = ""
-
-
-    init {
-        // 先用落盘缓存把页面填上，再联网换成最新推荐。
-        viewModelScope.launch {
-            starter = runCatching { MuseaCore.call { starterPicks() } }.getOrDefault(emptyList()).map { it.toVideo() }
-            bundledIds = starter.map { it.bvid }.toSet()
-            val history = Settings.homeHistory()
-            recent = history.first
-            heroes = history.second
-            val picks = HomeFeed.merge(bundledIds, starter, emptyList(), Settings.readHomePicks())
-            replacePlaceholder = picks.none { it.bvid !in bundledIds }
-            val artists = Settings.readHomeArtists().ifEmpty {
-                runCatching { MuseaCore.call { starterArtists() } }.getOrDefault(emptyList()).map { ArtistInfo(it.name, it.tag) }
-            }
-            val related = Settings.readHomeRelated()
-            val relatedSeedTitle = Settings.readHomeRelatedTitle()
-            if (related.isNotEmpty()) relatedSeed = Settings.readHomeRelatedSeed()
-            val favorites = readFavorites().orEmpty()
-            favorite = favorites.lastOrNull()
-            favoriteIds = favorites.map { it.first }
-            lastPlayed = Settings.lastPlayed()
-            _ui.update {
-                HomeUi(
-                    picks = picks,
-                    batch = emptyList(),
-                    related = related,
-                    relatedSeedTitle = relatedSeedTitle,
-                    artists = artists,
-                )
-            }
-            showBatch()
-            initialized = true
-            refresh()
-            updateRelated()
-            refreshArtists()
-        }
-    }
-
-    /** 联网补一批发现。同一时刻只有一个请求在途，失败时保留已有内容。 */
-    fun refresh() {
-        if (inFlight?.isActive == true) return
-        inFlight = viewModelScope.launch {
-            val rows = try {
-                MuseaCore.search { it.discover("") }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                null
-            }
-            val fresh = rows?.distinctVideos().orEmpty()
-            if (fresh.isEmpty()) {
-                _ui.update { it.copy(failed = true) }
-            } else {
-                val merged = HomeFeed.merge(bundledIds, starter, fresh, _ui.value.picks)
-                _ui.update { state ->
-                    state.copy(
-                        picks = merged,
-                        failed = false,
-                    )
-                }
-                if (replacePlaceholder && merged.any { it.bvid !in bundledIds }) {
-                    replacePlaceholder = false
-                    showBatch()
-                    updateRelated()
-                }
-                Settings.saveHomePicks(merged)
-            }
-        }
-    }
-
-    private fun showBatch() {
-        val state = _ui.value
-        val personal = if (relatedSeed == playing?.first || relatedSeed == favorite?.first || relatedSeed == lastPlayed?.first) state.related else emptyList()
-        val (batch, history) = HomeFeed.assemble(state.picks, bundledIds, recent, heroes, personal, state.batch)
-        if (batch.isEmpty()) return
-        _ui.update { it.copy(batch = batch) }
-        lastShown = System.currentTimeMillis()
-        recent = history.recent
-        heroes = history.heroes
-        viewModelScope.launch { Settings.saveHomeHistory(history.recent, history.heroes) }
-    }
-
-    fun pause() { leftAt = System.currentTimeMillis() }
-
-    fun resume(atTop: Boolean) {
-        val left = leftAt
-        leftAt = null
-        if (!initialized) return
-        if (atTop && HomeFeed.shouldRotate(lastShown, left, System.currentTimeMillis())) nextBatch()
-        else updateRelated()
-    }
-
-    private suspend fun readFavorites() = try {
-        MuseaCore.library { library -> library.favorites().map { it.bvid to it.title } }
-    } catch (e: kotlinx.coroutines.CancellationException) {
-        throw e
-    } catch (_: Exception) {
-        null
-    }
-
-    fun refreshFavorites() {
-        if (!initialized) return
-        viewModelScope.launch {
-            val favorites = readFavorites() ?: return@launch
-            val ids = favorites.map { it.first }
-            if (ids == favoriteIds) return@launch
-            favoriteIds = ids
-            favorite = favorites.lastOrNull()
-            updateRelated()
-            refreshArtists()
-        }
-    }
-
-    fun nextBatch() {
-        replacePlaceholder = false
-        showBatch()
-        updateRelated()
-        if (_ui.value.picks.count { it.bvid !in bundledIds && it.bvid !in recent } < BATCH * 2) refresh()
-    }
-
-    fun anotherGroup() = _ui.update { state ->
-        val groups = (state.artists.size + 5) / 6
-        if (groups == 0) state else state.copy(group = (state.group + 1) % groups)
-    }
-
-    /** 播放换了曲目：相关推荐跟着换种子。后发起的查询先回来也不会盖掉新的。 */
-    fun onTrackChanged(bvid: String?, title: String) {
-        playing = bvid?.takeIf { it.isNotBlank() }?.let { it to title }
-        if (initialized) updateRelated()
-    }
-
-    private fun updateRelated() {
-        val (seed, title) = playing ?: favorite ?: lastPlayed ?: _ui.value.batch.firstOrNull()?.let { it.bvid to it.headline } ?: return
-        if (relatedSeed == seed) {
-            if (relatedJob?.isActive == true) return
-            if (HomeFeed.isFresh(relatedUpdatedAt, System.currentTimeMillis())) return
-        } else {
-            relatedUpdatedAt = null
-            relatedSeed = seed
-            _ui.update { it.copy(related = emptyList(), relatedSeedTitle = "") }
-        }
-        relatedJob?.cancel()
-        relatedJob = viewModelScope.launch { loadRelated(seed, title) }
-    }
-
-    private suspend fun loadRelated(seed: String, seedTitle: String) {
-        val rows = try {
-            MuseaCore.search { it.discover(seed) }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            return
-        }
-        val videos = rows.distinctVideos().filter { it.bvid != seed }
-        if (videos.isEmpty() || seed != relatedSeed) return
-        relatedUpdatedAt = System.currentTimeMillis()
-        _ui.update { it.copy(related = videos, relatedSeedTitle = seedTitle) }
-        Settings.saveHomeRelated(videos, seed, seedTitle)
-    }
-
-    /** 艺人：个人来源（最近收藏的 3 个视频）优先，其次音乐区周榜，内置精选垫底。 */
-    private fun refreshArtists() {
-        artistJob?.cancel()
-        artistJob = viewModelScope.launch { loadArtists() }
-    }
-
-    private suspend fun loadArtists() {
-        val seeds = favoriteIds.filter { it.isNotBlank() }.distinct().takeLast(3)
-            .ifEmpty { listOfNotNull(relatedSeed.takeIf { it.isNotBlank() }) }
-            .joinToString("\n")
-        val found = try {
-            MuseaCore.search { it.discoverArtists(seeds) }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            return
-        }
-        if (found.isEmpty()) return
-        val merged = (found.map { ArtistInfo(it.name, it.tag) } + _ui.value.artists).distinctBy { it.name.lowercase() }.take(48)
-        _ui.update { it.copy(artists = merged) }
-        Settings.saveHomeArtists(merged)
+@Composable
+fun SourcePrompt() {
+    val actions = LocalActions.current
+    val restoring by MuseaCore.restoring.collectAsStateWithLifecycle()
+    Column {
+        HomeHeader()
+        if (restoring) LoadingRows()
+        else StateCard(MuseaIcons.User, "想听点什么？", "登录音乐平台，发现喜欢的音乐和现场。", "管理音源与账号", { actions.openSheet(Sheet.Settings) })
     }
 }
-
 @Composable
 fun HomeScreen(vm: HomeViewModel = viewModel()) {
     val ui by vm.ui.collectAsStateWithLifecycle()
-    val actions = LocalActions.current
-    val player = LocalPlayerState.current
-    val visible = LocalMainVisible.current
-
-    val hero = ui.batch.firstOrNull()
-    val tiles = ui.batch.drop(1)
-    val faces = ui.artists.drop(ui.group * 6).take(6).ifEmpty { ui.artists.take(6) }
-    val tail = ui.picks.filterNot { row -> ui.batch.any { it.bvid == row.bvid } }
-    val related = ui.related.filterNot { row -> ui.batch.any { it.bvid == row.bvid } }
-    val more = related.ifEmpty { tail.take(16) }
-    val reduced = LocalPrefs.current.reduceMotion
-
-    // 相关推荐跟着正在播放的曲目走。
-    val playing = player.now.track
-    androidx.compose.runtime.LaunchedEffect(playing?.bvid) {
-        vm.onTrackChanged(playing?.bvid, playing?.videoTitle.orEmpty())
+    val ids by MuseaCore.active.collectAsStateWithLifecycle()
+    val restoring by MuseaCore.restoring.collectAsStateWithLifecycle()
+    val music = ids.filter { it != "bilibili" }
+    if (ids.isEmpty() && (!restoring || ui.lists.isEmpty() && ui.daily.isEmpty())) { SourcePrompt();return }
+    var page by rememberSaveable { mutableStateOf("首页") }
+    var playlist by remember { mutableStateOf<SearchItem?>(null) }
+    var listOffset by remember(ui.source) { mutableIntStateOf(0) }
+    var dailyOffset by remember(ui.source) { mutableIntStateOf(0) }
+    val actions=LocalActions.current
+    val engine=LocalEngine.current
+    val scope=rememberCoroutineScope()
+    val listState=rememberLazyListState()
+    val palette=LocalPalette.current
+    val visible=LocalMainVisible.current
+    val sectionPadding=Modifier.padding(horizontal=20.dp)
+    BackHandler(enabled=visible && (page!="首页" || playlist!=null)) {
+        if (playlist!=null) playlist=null else page="首页"
     }
-    val list = androidx.compose.foundation.lazy.rememberLazyListState()
-    if (visible) androidx.compose.runtime.LaunchedEffect(player.now.favorite) { vm.refreshFavorites() }
-    if (visible) LifecycleResumeEffect(vm) {
-        vm.resume(!list.canScrollBackward)
-        onPauseOrDispose { vm.pause() }
+    LifecycleResumeEffect(Unit) { vm.resume();onPauseOrDispose {} }
+    DisposableEffect(page,visible) {
+        vm.full(page=="音乐现场" && visible)
+        onDispose { vm.full(false) }
     }
+    LaunchedEffect(ids) {
+        if (playlist?.provider !in ids) playlist=null
+        if (music.isEmpty() && page in listOf("排行榜","每日推荐","推荐歌单")) page="首页"
+    }
+    fun openList(row:SearchItem) { if (row.provider in ids) playlist=row }
+    fun playList(row:SearchItem) {
+        if(row.provider !in ids)return
+        scope.launch {
+            val items=optional { MuseaCore.catalog { it.catalog(row.provider,CatalogKind.PLAYLIST,row.id) } }
+            if(items.isNullOrEmpty()) actions.toast("未能获取歌单，请重试") else engine.playTracks(items)
+        }
+    }
+    playlist?.let { CatalogScreen("歌单", it, music) {playlist=null};return }
+    if (page=="排行榜" && music.isNotEmpty()) {
+        CatalogScreen(page,null,music) {page="首页"}
+        return
+    }
+    val artistLabel = when {
+        music.isEmpty() -> "音乐 UP 主"
+        "bilibili" in ids -> "艺人与 UP 主"
+        else -> "推荐艺人"
+    }
+    if (page!="首页") {
+        key(page) {
+            LazyColumn(Modifier.fillMaxSize(),contentPadding=PaddingValues(bottom=20.dp)) {
+                item { PageHeading(if (page == "艺人与 UP 主") artistLabel else page) {page="首页"} }
+                if(page!="音乐现场" && music.isNotEmpty()) item { SourceTabs(music,ui.source,onChange=vm::source) }
+                when (page) {
+                    "每日推荐" -> {
+                        item { PlayAll(ui.daily) }
+                        itemsIndexed(ui.daily, key={_,r->r.key}) { index,row -> CatalogRow(row,index+1) }
+                    }
+                    "推荐歌单" -> items(ui.lists.chunked(3)) { albums ->
+                        Row(Modifier.fillMaxWidth().padding(horizontal=20.dp,vertical=8.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+                            albums.forEach { Album(it,Modifier.weight(1f)) {openList(it)} }
+                            repeat(3-albums.size){Spacer(Modifier.weight(1f))}
+                        }
+                    }
+                    "艺人与 UP 主" -> items(ui.artists.chunked(4)) { artists ->
+                        Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=12.dp),horizontalArrangement=Arrangement.SpaceAround) {
+                            artists.forEach { Person(it) }
+                        }
+                    }
+                    "音乐现场" -> liveShelf(ui,true,vm)
+                }
+                if(page!="音乐现场" && ui.loading && ui.daily.isEmpty()) item {LoadingRows()}
+            }
+        }
+        return
+    }
+    LazyColumn(Modifier.fillMaxSize(),state=listState,contentPadding=PaddingValues(bottom=22.dp),
+        verticalArrangement=Arrangement.spacedBy(6.dp)) {
+        item { HomeHeader() }
+        item { Greeting() }
+        if(music.isNotEmpty() || ui.lists.isNotEmpty()) {
+            item { SourceTabs(music,ui.source,onChange=vm::source) }
+            item {
+                val heroes=ui.lists.take(5)
+                if(heroes.isNotEmpty()) key(ui.source) {
+                    val pager=rememberPagerState { heroes.size }
+                    Box {
+                        HorizontalPager(pager) { i -> HeroCard(heroes[i],{openList(heroes[i])},{playList(heroes[i])}) }
+                        Row(Modifier.align(Alignment.BottomCenter).padding(bottom=10.dp),horizontalArrangement=Arrangement.spacedBy(5.dp)) {
+                            repeat(heroes.size){i-> Box(Modifier.height(5.dp).width(if(pager.currentPage==i)15.dp else 5.dp)
+                                .background(Color.White.copy(alpha=if(pager.currentPage==i)1f else .52f), CircleShape))}
+                        }
+                    }
+                } else if(ui.loading) Skeleton(sectionPadding.fillMaxWidth().height(202.dp),20.dp)
+                else StateCard(MuseaIcons.Repeat,"暂无推荐歌单","可以稍后重试","重新加载",{vm.reload()})
+            }
+        }
+        item {
+            Row(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=10.dp),horizontalArrangement=Arrangement.SpaceEvenly) {
+                val shortcuts = buildList {
+                    if(music.isNotEmpty()){ add("每日推荐" to MuseaIcons.Lyric); add("排行榜" to MuseaIcons.Logo) }
+                    add("艺人与 UP 主" to MuseaIcons.User)
+                    add("音乐现场" to MuseaIcons.Video)
+                }
+                shortcuts.forEach { (label,icon) ->
+                    Column(Modifier.weight(1f).plainClickable {page=label}, horizontalAlignment=Alignment.CenterHorizontally) {
+                        Box(Modifier.size(46.dp).background(palette.tint,RoundedCornerShape(16.dp)),contentAlignment=Alignment.Center) {
+                            Icon(icon,null,Modifier.size(22.dp),tint=palette.deep)
+                        }
+                        Text(if(label=="艺人与 UP 主") (if(music.isEmpty()) "音乐 UP 主" else if("bilibili" in ids)"艺人与 UP" else "艺人") else label,
+                            Modifier.padding(top=6.dp),style=textStyle(12,550,color=Ink.Text),maxLines=1)
+                    }
+                }
+            }
+        }
+        if(ui.lists.isNotEmpty() || ui.loading && music.isNotEmpty()) {
+            item { ShelfTitle("为你推荐的歌单",{page="推荐歌单"}) {
+                if(ui.lists.size>3)listOffset=(listOffset+3)%ui.lists.size else vm.reload()
+            } }
+            item {
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val w=(maxWidth-64.dp)/3
+                    val cards=ui.lists.rotate(listOffset)
+                    key(listOffset,ui.source) {
+                        LazyRow(contentPadding=PaddingValues(horizontal=20.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+                            if(cards.isEmpty())items(3){Skeleton(Modifier.size(w),14.dp)}
+                            else items(cards){row-> Album(row,Modifier.width(w)){openList(row)} }
+                        }
+                    }
+                }
+            }
+        }
+        if(ui.daily.isNotEmpty() || ui.loading && music.isNotEmpty()){
+            item { ShelfTitle("每日推荐",{page="每日推荐"}){dailyOffset+=4} }
+            if(ui.daily.isEmpty())item {LoadingRows()}
+            else items(ui.daily.rotate(dailyOffset).take(4)){CatalogRow(it)}
+        }
+        if(ui.artists.isNotEmpty() || ui.loading) {
+            item {SectionHeader(artistLabel,sectionPadding,"全部"){page="艺人与 UP 主"}}
+            item {
+                LazyRow(contentPadding=PaddingValues(horizontal=20.dp),horizontalArrangement=Arrangement.spacedBy(13.dp)) {
+                    if(ui.artists.isEmpty())items(5){ Skeleton(Modifier.size(68.dp),34.dp) }
+                    else items(ui.artists){Person(it)}
+                }
+            }
+        }
+        liveShelf(ui,false,vm){page="音乐现场"}
+        item { ListeningLetter() }
+    }
+}
 
-    LazyColumn(
-        Modifier.fillMaxSize(),
-        state = list,
-        contentPadding = PaddingValues(bottom = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        item(key = "header") { HomeHeader() }
-        item(key = "greeting") {
-            Greeting(count = ui.batch.size, onNext = vm::nextBatch)
+private fun <T> List<T>.rotate(offset:Int):List<T> {
+    if(isEmpty())return this
+    val n=offset%size
+    return drop(n)+take(n)
+}
+
+@Composable
+private fun ListeningLetter() {
+    val actions=LocalActions.current
+    var index by rememberSaveable { mutableIntStateOf(0) }
+    val letters=listOf(
+        "海浪" to "坐过一站也没关系，等这首歌放完，再沿着河边慢慢走回去。",
+        "旅行的意义" to "列车穿过隧道，阳光一下落在对面的空座上。那一刻我才发现，耳机里的歌已经陪我走了好远。"
+    )
+    val (song,text)=letters[index%letters.size]
+    val palette=LocalPalette.current
+    Column(Modifier.fillMaxWidth().padding(horizontal=20.dp,vertical=12.dp).clip(RoundedCornerShape(18.dp))
+        .background(palette.tint).plainClickable {actions.search(song)}.padding(16.dp)) {
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            Text("听歌来信",Modifier.weight(1f),style=textStyle(13,650,spacing=2f,color=palette.deep))
+            GlyphBtn(MuseaIcons.Repeat,palette.deep,iconSize=16.dp,width=32.dp,height=30.dp){index++}
         }
-        if (hero != null) {
-            item(key = "hero") {
-                androidx.compose.animation.Crossfade(hero, animationSpec = androidx.compose.animation.core.tween(if (reduced) 0 else 260), label = "hero") { video ->
-                    HeroCard(video) { actions.play(video) }
-                }
-            }
-        }
-        if (tiles.isNotEmpty()) {
-            item(key = "shelf-head") {
-                SectionHeader("为你精选", Modifier.padding(horizontal = 20.dp), actionLabel = "全部") { actions.search("") }
-            }
-            item(key = "shelf") {
-                androidx.compose.animation.Crossfade(tiles, animationSpec = androidx.compose.animation.core.tween(if (reduced) 0 else 220), label = "shelf") { rows ->
-                    Shelf(rows) { actions.play(it) }
-                }
-            }
-        }
-        if (faces.isNotEmpty()) {
-            item(key = "people-head") {
-                SectionHeader(
-                    "发现艺人与 UP 主",
-                    Modifier.padding(horizontal = 20.dp),
-                    actionLabel = "换一组",
-                    actionIcon = MuseaIcons.Repeat,
-                    onAction = vm::anotherGroup,
-                )
-            }
-            item(key = "faces") { Faces(faces) { actions.search(it.name) } }
-        }
-        if (more.isNotEmpty()) {
-            item(key = "more-head") {
-                SectionHeader(
-                    if (related.isNotEmpty()) "相关推荐" else "更多音乐视频",
-                    Modifier.padding(horizontal = 20.dp),
-                    actionLabel = "搜索",
-                ) { actions.search("") }
-            }
-            if (related.isNotEmpty() && ui.relatedSeedTitle.isNotBlank()) {
-                item(key = "more-seed") {
-                    Text(
-                        "来自「${ui.relatedSeedTitle}」",
-                        style = textStyle(12.5f, 400, color = Ink.Sub),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 20.dp).padding(bottom = 2.dp),
-                    )
-                }
-            }
-            items(more, key = { "more:${it.bvid}" }) { video ->
-                val current = player.now.track?.bvid == video.bvid
-                VideoRow(
-                    cover = video.cover,
-                    title = video.title,
-                    subtitle = video.upLine,
-                    onClick = { actions.play(video) },
-                    active = current,
-                    modifier = Modifier.padding(horizontal = 20.dp),
-                    trailing = { MoreButton { actions.openSheet(Sheet.Parts(video.bvid)) } },
-                )
-            }
-        }
-        // 提示放在最后：有内容可看时只是一行重试，什么都没有时才给整张提示卡。
-        if (ui.failed && ui.picks.isEmpty()) {
-            item(key = "offline") {
-                StateCard(
-                    icon = MuseaIcons.Repeat,
-                    title = "推荐暂时无法加载",
-                    description = "仍可搜索和播放，稍后可以重新加载。",
-                    actionLabel = "重新加载",
-                    onAction = vm::refresh,
-                )
-            }
-        } else if (ui.failed) {
-            item(key = "retry") {
-                Text(
-                    "推荐暂时无法补充 · 点此重试",
-                    style = textStyle(13, 450, color = Ink.Sub),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .plainClickable { vm.refresh() }
-                        .padding(horizontal = 20.dp, vertical = 14.dp),
-                )
-            }
-        }
+        Text(text,style=TextStyle(fontFamily=FontFamily.Serif,fontSize=16.sp,lineHeight=28.sp,color=Ink.Text))
+        Text("《$song》 · 幕声编辑部",Modifier.padding(top=12.dp),style=textStyle(12,color=Ink.Sub))
     }
 }
 
 @Composable
 private fun HomeHeader() {
-    val account by MuseaCore.account.collectAsStateWithLifecycle()
+    val accounts by MuseaCore.profiles.collectAsStateWithLifecycle()
     val palette = LocalPalette.current
     val actions = LocalActions.current
     Row(
@@ -458,15 +252,16 @@ private fun HomeHeader() {
             if (updates.hasUpdate) Box(Modifier.align(Alignment.TopEnd).padding(top = 8.dp, end = 6.dp)
                 .size(7.dp).background(palette.accent, androidx.compose.foundation.shape.CircleShape))
         }
-        val loggedIn = account.name.isNotBlank()
+        val active by MuseaCore.active.collectAsStateWithLifecycle()
+        val faces = active.mapNotNull(accounts::get)
         Box(
             Modifier.size(48.dp).clip(CircleShape)
-                .semantics { contentDescription = if (loggedIn) "账号详情" else "登录 B 站" }
-                .plainClickable { actions.openSheet(Sheet.Login) },
+                .semantics { contentDescription = "管理音源与账号" }
+                .plainClickable { actions.openSheet(Sheet.Settings) },
             contentAlignment = Alignment.Center,
         ) {
-            if (loggedIn) {
-                AccountAvatar(account, 32.dp)
+            if (faces.isNotEmpty()) {
+                JoinedAvatar(faces)
             } else {
                 Box(Modifier.size(32.dp).clip(CircleShape).background(Color.White)
                     .border(1.dp, Color(0x14223126), CircleShape), contentAlignment = Alignment.Center) {
@@ -477,11 +272,11 @@ private fun HomeHeader() {
     }
 }
 
-/** 问候语 + 「今天的推荐 · N 条精选 · 换一批」。补货在后台进行，不显示任何加载提示。 */
 @Composable
-private fun Greeting(count: Int, onNext: () -> Unit) {
-    val account by MuseaCore.account.collectAsStateWithLifecycle()
-    val palette = LocalPalette.current
+private fun Greeting() {
+    val profiles by MuseaCore.profiles.collectAsStateWithLifecycle()
+    val preferred by MuseaCore.preferred.collectAsStateWithLifecycle()
+    val account = profiles[preferred] ?: MuseaCore.Account()
     var hour by remember { mutableIntStateOf(Calendar.getInstance().get(Calendar.HOUR_OF_DAY)) }
     androidx.compose.runtime.LaunchedEffect(Unit) {
         while (true) {
@@ -498,31 +293,12 @@ private fun Greeting(count: Int, onNext: () -> Unit) {
     }
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
         Text(
-            if (account.name.isNotBlank()) "$greeting，${account.name}。" else "$greeting。",
-            style = textStyle(23, 700, 1.25f, spacing = -0.5f, color = Ink.Text),
+            if (account.name.isNotBlank()) "$greeting，${account.name}" else "$greeting",
+            style = textStyle(26, 700, 1.25f, spacing = -0.5f, color = Ink.Text),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(top = 6.dp),
         )
-        Row(
-            Modifier.fillMaxWidth().padding(top = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                if (hour < 5 || hour >= 18) "今晚的推荐" else "今天的推荐",
-                style = textStyle(18, 650, 1.3f, spacing = -0.18f, color = Ink.Text),
-            )
-            Spacer(Modifier.weight(1f))
-            if (count > 0) {
-                Row(
-                    Modifier.plainClickable(onClick = onNext).height(40.dp).padding(start = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("换一批", style = textStyle(13, 500, color = Ink.MetaAction))
-                    Icon(MuseaIcons.Repeat, null, tint = Ink.MetaAction, modifier = Modifier.padding(start = 4.dp).size(16.dp))
-                }
-            }
-        }
     }
 }
 
@@ -535,9 +311,9 @@ private val HeroGradient = Brush.verticalGradient(
 )
 
 @Composable
-private fun HeroCard(video: Video, onPlay: () -> Unit) {
+private fun HeroCard(video: SearchItem, onOpen: () -> Unit, onPlay: () -> Unit) {
     val origin = app.musea.player.ui.LocalCoverOrigin.current
-    val key = "hero:" + video.bvid
+    val key = "hero:" + video.provider + ":" + video.id
     val radius = LocalPrefs.current.radiusDp.dp + 2.dp
     val shape = RoundedCornerShape(radius)
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
@@ -548,7 +324,7 @@ private fun HeroCard(video: Video, onPlay: () -> Unit) {
                 .fillMaxWidth()
                 .height(height)
                 .shadow(8.dp, shape, clip = true, ambientColor = Color(0x55332318), spotColor = Color(0x55332318))
-                .plainClickable { origin.value = key; onPlay() },
+                .plainClickable(onClick = onOpen),
         ) {
             Cover(video.cover, Modifier.fillMaxSize(), alignment = BiasAlignment(0f, -0.2f), sharedKey = key)
             Box(Modifier.fillMaxSize().background(HeroGradient))
@@ -564,7 +340,7 @@ private fun HeroCard(video: Video, onPlay: () -> Unit) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(MuseaIcons.Logo, null, tint = Ink.EyebrowIcon, modifier = Modifier.size(14.dp))
-                Text(video.series.ifBlank { "今日推荐" }, maxLines = 1, overflow = TextOverflow.Ellipsis, style = textStyle(11, 500, spacing = 1f, color = Color.White), modifier = Modifier.padding(start = 6.dp))
+                Text("今日精选", maxLines = 1, overflow = TextOverflow.Ellipsis, style = textStyle(11, 500, spacing = 1f, color = Color.White), modifier = Modifier.padding(start = 6.dp))
             }
 
             val captionWidth = width - 88.dp
@@ -574,14 +350,14 @@ private fun HeroCard(video: Video, onPlay: () -> Unit) {
                     .offset(17.dp, (-17).dp)
                     .widthIn(max = captionWidth),
             ) {
-                val long = video.headline.length > 13
+                val long = video.title.length > 13
                 Text(
-                    video.headline,
+                    video.title,
                     style = textStyle(if (long) 19 else 22, 700, 1.34f, spacing = -0.15f, color = Color.White),
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                val meta = listOf(video.upLine, video.duration).filter { it.isNotBlank() }.joinToString("　·　")
+                val meta = listOf(providerName(video.provider), "播放歌单").filter { it.isNotBlank() }.joinToString("　·　")
                 if (meta.isNotEmpty()) {
                     Text(
                         meta,
@@ -604,46 +380,6 @@ private fun HeroCard(video: Video, onPlay: () -> Unit) {
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(MuseaIcons.Play, "播放", tint = Color(0xFF1D2420), modifier = Modifier.size(19.dp))
-            }
-        }
-    }
-}
-
-@Composable
-private fun Shelf(videos: List<Video>, onPlay: (Video) -> Unit) {
-    val radius = LocalPrefs.current.radiusDp
-    BoxWithConstraints(Modifier.fillMaxWidth().heightIn(min = 150.dp)) {
-        val width = (maxWidth - 40.dp) * 0.45f
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 20.dp),
-            horizontalArrangement = Arrangement.spacedBy(13.dp),
-        ) {
-            items(videos, key = { it.bvid }) { video -> AlbumCard(video, width, radius.dp, onClick = { onPlay(video) }) }
-        }
-    }
-}
-
-@Composable
-private fun Faces(artists: List<ArtistInfo>, onPick: (ArtistInfo) -> Unit) {
-    LazyRow(
-        contentPadding = PaddingValues(start = 20.dp, end = 16.dp, top = 1.dp, bottom = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        items(artists, key = { it.name }) { artist ->
-            Column(
-                Modifier.width(73.dp).heightIn(min = 96.dp).plainClickable { onPick(artist) },
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Avatar(artist.name)
-                Text(artist.name, style = textStyle(13, 550, 1.36f, color = Ink.Text),
-                    modifier = Modifier.padding(top = 5.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    artist.tag,
-                    style = textStyle(11, 400, color = Ink.Sub),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 3.dp),
-                )
             }
         }
     }

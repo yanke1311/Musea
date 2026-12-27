@@ -12,6 +12,7 @@ Item {
     QtObject {
         id: playerStub
         property int currentEntryId: 1
+        property string currentKey: "bilibili:BVTEST:34"
         property string currentBvid: "BVTEST"
         property var favoriteIds: []
         property var firstPartIds: ({})
@@ -30,6 +31,7 @@ Item {
         property bool subtitlesEnabled: false
         property bool subtitlesBusy: false
         property bool subtitleNeedsLogin: false
+        property bool biliActive: true
         property string accountName: ""
         property string accountAvatar: ""
         property QtObject playlists: ListModel {}
@@ -106,6 +108,15 @@ Item {
         width: tests.width
         height: expanded ? 96 : 84
         controller: playerStub
+        motionEnabled: false
+    }
+
+    Musea.FloatingLyricsWindow {
+        id: overlay
+        visible: false
+        line: stage.desktopText
+        status: playerStub.lyricRows.length ? "" : stage.emptyStatus
+        typography: stage.lyricTypography
         motionEnabled: false
     }
 
@@ -211,13 +222,13 @@ Item {
             const sidebar = createTemporaryObject(sidebarFixture, tests)
             const footer = findChild(sidebar, "sidebarFooter")
             const settings = findChild(footer, "sidebarSettings")
-            const account = findChild(footer, "sidebarAccount")
+            const account = findChild(footer, "sidebarPlugins")
             tryVerify(() => settings.width > 0 && account.x >= settings.x + settings.width)
             compare(settings.y, account.y)
             compare(footer.mapToItem(sidebar, 0, footer.height).y, sidebar.height - 12)
             const actions = []
             sidebar.showSettings.connect(source => actions.push(source))
-            sidebar.showAccount.connect(source => actions.push(source))
+            sidebar.showPlugins.connect(source => actions.push(source))
             mouseClick(settings)
             mouseClick(account)
             compare(actions, [settings, account])
@@ -445,6 +456,82 @@ Item {
             } finally {
                 playerStub.playIntent = Qt.binding(() => playerStub.media.playbackState === MediaPlayer.PlayingState)
                 Musea.ThemePalette.lyricOffsetMs = offset
+            }
+        }
+
+        function test_mv_uses_embedded_video_without_subtitle_or_bili_requests() {
+            const originalKey = playerStub.currentKey
+            const originalBvid = playerStub.currentBvid
+            try {
+                playerStub.currentBvid = ""
+                playerStub.videoRequests = []
+                playerStub.currentKey = "netease:mv:42"
+                verify(stage.platformVideo)
+                verify(stage.videoMode)
+                verify(findChild(stage,"relatedVideo").visible)
+                const toggle = findChild(stage,"videoToggle")
+                verify(toggle.visible)
+                playerStub.videoPreview.ready = true
+                verify(stage.videoReady)
+                toggle.clicked()
+                verify(!stage.videoReady)
+                toggle.clicked()
+                verify(stage.videoReady)
+                compare(playerStub.videoRequests.length,0)
+                playerStub.currentKey = "netease:42"
+                verify(!stage.videoMode)
+                verify(!toggle.visible)
+            } finally {
+                playerStub.videoPreview.ready = false
+                playerStub.currentKey = originalKey
+                playerStub.currentBvid = originalBvid
+            }
+        }
+
+        function test_music_sources_and_desktop_lyrics_follow_seek() {
+            const originalKey = playerStub.currentKey
+            const originalBvid = playerStub.currentBvid
+            const originalExpanded = bar.expanded
+            const originalRows = playerStub.lyricRows
+            const originalStatus = playerStub.lyricStatus
+            const caption = findChild(overlay.contentItem,"floatingCaption")
+            try {
+                bar.expanded = true
+                playerStub.currentBvid = ""
+                playerStub.currentKey = "netease:42"
+                playerStub.lyricStatus = ""
+                playerStub.lyricRows = []
+                compare(stage.sourceName, "网易云音乐")
+                verify(!stage.emptyStatus.includes("B 站"))
+                verify(!findChild(stage,"videoToggle").visible)
+                verify(!findChild(bar,"subtitleToggle").visible)
+                playerStub.lyricRows = [{ms:1000,endMs:2500,text:"甲",translation:"A"},{ms:4000,endMs:6000,text:"乙"}]
+                overlay.show()
+                playerStub.media.position = 1300
+                tryCompare(caption,"text","甲\nA")
+                compare(stage.activeText,"甲")
+                playerStub.media.position = 4800
+                tryCompare(caption,"text","乙")
+                playerStub.media.position = 3000
+                tryCompare(caption,"text","")
+                playerStub.media.position = 1800
+                tryCompare(caption,"text","甲\nA")
+                playerStub.currentKey = "qqmusic:42"
+                playerStub.lyricRows = [{ms:0,endMs:5000,text:"丙"}]
+                compare(stage.sourceName, "QQ 音乐")
+                tryCompare(caption,"text","丙")
+                playerStub.lyricRows = []
+                playerStub.lyricStatus = "当前版本暂无同步歌词"
+                tryCompare(caption,"text",playerStub.lyricStatus)
+            } finally {
+                overlay.hide()
+                tests.Window.window.requestActivate()
+                tryVerify(() => tests.Window.window.active)
+                playerStub.currentKey = originalKey
+                playerStub.currentBvid = originalBvid
+                playerStub.lyricRows = originalRows
+                playerStub.lyricStatus = originalStatus
+                bar.expanded = originalExpanded
             }
         }
 

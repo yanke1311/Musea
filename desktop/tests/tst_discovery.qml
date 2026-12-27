@@ -26,16 +26,27 @@ TestCase {
     Musea.HomePage {
         id: home
         controller: QtObject {
-            property var discoveryRows: Array.from({length: 8}, (_, index) => ({
-                title: "音乐视频 " + index, bvid: String(index), author: "演唱者", cover: ""
+            property bool biliActive: true
+            property var discoveryRows: Array.from({length: 100}, (_, index) => ({
+                title: "艺人"+index+"《歌曲"+index+"》现场", bvid: String(index), author: "上传者"+index, cover: ""
             }))
             property var relatedRows: []
             property var bundledPicks: []
-            function homeBatch(current) {
-                const rows = discoveryRows.concat(bundledPicks)
-                    .filter(row => !current.some(old => old.bvid === row.bvid)).slice(0, 6)
-                return {rows, recent: rows.map(row => row.bvid)}
+            property string saved: "{}"
+            function liveHistory() {return saved}
+            function saveLiveHistory(value) {saved=value}
+            // 只模拟引擎回执。选择规则由 core/src/home.rs 的测试覆盖。
+            function selectFeed(json) {
+                const input=JSON.parse(json)
+                const history=input.history
+                const prior=history.live || []
+                const list=input.discovery.filter(r=>!prior.some(ids=>ids.includes(r.bvid)))
+                const rows=list.slice(0,input.full?12:4)
+                if (input.full) {history.live=[rows.map(r=>r.bvid),...prior].slice(0,5)}
+                return JSON.stringify({rows,history})
             }
+            function browseMusic(id,kind,key) {return ++refreshRequests}
+            signal catalogReady(int request, string id, string kind, var rows, string error)
             property var favoriteIds: []
             property var firstPartIds: ({})
             function isFavorite(bvid, cid, ids, parts) { return false }
@@ -68,6 +79,7 @@ TestCase {
         property int lyricOffsetMs: 0
         property int glassOpacity: 90
         property int fontScale: 100
+        property bool dark: false
         property bool compactDensity: false
     }
     Binding { target: Musea.ThemePalette; property: "themeId"; value: themePrefs.themeId }
@@ -84,6 +96,14 @@ TestCase {
         id: settings
         preferences: themePrefs
         controller: QtObject {
+            property var providers: [
+                {id: "qqmusic", name: "QQ 音乐", enabled: true, signedIn: false, notice: "等待授权"},
+                {id: "netease", name: "网易云音乐", enabled: true, signedIn: false, notice: "等待授权"},
+                {id: "bilibili", name: "哔哩哔哩", enabled: true, signedIn: false, notice: ""}
+            ]
+            property var activeAccounts: []
+            property string displayName: ""
+            property string curatedMode: "light"
             property int playOrder: 0
             property bool canSetPlayOrder: true
             property real volume: 0.5
@@ -147,11 +167,41 @@ TestCase {
         }
     }
 
+    function test_signOutHidesCachedDiscoveryAndRestoresOnLogin() {
+        const backend = home.controller
+        const prior = visible
+        visible = true
+        try {
+            backend.biliActive = false
+            compare(home.featuredBatch.length, 0)
+            compare(home.picks.length, 0)
+            verify(findChild(home, "connectSource").visible)
+        } finally {
+            backend.biliActive = true
+            tryVerify(() => home.featuredBatch.length > 0)
+            visible = prior
+        }
+    }
+
+    function test_settingsAccountKeepsNavigation() {
+        settings.open()
+        try {
+            tryCompare(settings, "opened", true)
+            for (let n of [3,4,1,4,3,0,2,6,5]) {
+                const item = findChild(settings.contentItem, "settingsCategory-" + n)
+                tryVerify(() => item && item.visible)
+                mouseClick(item)
+                compare(settings.section, n)
+                verify(settings.opened)
+            }
+        } finally { settings.close() }
+    }
+
     function test_settingsUpdateButtonShowsProgressAndReleaseLink() {
         settings.updates = mockUpdates
         settings.open()
         try {
-            const about = findChild(settings.contentItem, "settingsCategory-3")
+            const about = findChild(settings.contentItem, "settingsCategory-6")
             tryVerify(() => about && about.visible)
             mouseClick(about)
             wait(120)
@@ -196,44 +246,131 @@ TestCase {
     }
 
     function test_batchesStayFullDuringBackgroundRefresh() {
-        const controller = home.controller
-        const original = controller.discoveryRows
+        const priorVisible = visible
+        visible = true
+        const live = findChild(home, "liveFeed")
+        const next = findChild(home, "nextFeatured")
+        const backend = home.controller
+        const original = backend.discoveryRows
+        home.section = "live"
         try {
-            controller.discoveryBusy = false
-            controller.refreshRequests = 0
-            home.prefetchBudget = 2
-            home.heldBatch = original.slice(0, 6)
-            controller.discoveryRows = [original[0]]
-            controller.bundledPicks = Array.from({length: 20}, (_, index) => ({
-                title: "内置视频 " + index, bvid: "bundled-" + index, author: "演唱者", cover: ""
-            }))
-            const next = findChild(home, "nextFeatured")
-            compare(home.featured.bvid, original[0].bvid)
-            verify(home.onlineReserve < home.batchSize * 2)
-            const prefetch = Array.from(home.data).find(object => object.interval === 4000)
-            verify(prefetch)
-            prefetch.triggered()
-            compare(controller.refreshRequests, 1)
-            verify(controller.discoveryBusy)
-            for (let index = 0; index < 8; index++) {
-                const previous = home.featuredBatch.map(row => row.bvid)
+            tryCompare(live, "loading", false)
+            tryCompare(live, "size", 12)
+            wait(25)
+            const recent = []
+            for (let i=0; i<7; ++i) {
                 next.clicked()
-                compare(home.featuredBatch.length, 6)
-                verify(home.featuredBatch.every(row => !previous.includes(row.bvid)))
-                compare(next.text, "换一批")
+                compare(live.rows.length,12)
+                const ids = live.rows.map(r=>r.bvid)
+                verify(ids.every(id=>!recent.some(round=>round.includes(id))))
+                recent.unshift(ids)
+                recent.splice(5)
+                compare(new Set(live.rows.map(r=>r.author)).size,12)
             }
-            controller.discoveryRows = [original[0], { bvid: "new", title: "新发现", author: "演唱者", cover: "" }]
-            controller.discoveryBusy = false
+            compare(JSON.parse(backend.saved).live.length,5)
+            const prior = live.rows.map(r=>r.bvid)
+            backend.discoveryRows = original.slice().reverse()
+            compare(live.rows.map(r=>r.bvid),prior)
+            backend.discoveryRows = []
+            backend.relatedRows = original
             next.clicked()
-            compare(home.featured.bvid, "new")
+            verify(live.loading)
+            compare(live.rows.length,0)
+            compare(live.displayRows.map(r=>r.bvid),prior)
+            const id=live.pending.bilibili
+            backend.catalogReady(id,"bilibili","live",[],"error")
+            verify(!live.loading)
+            compare(live.rows.map(r=>r.bvid),prior)
+            backend.catalogReady(id,"bilibili","live",original,"")
+            compare(live.rows.map(r=>r.bvid),prior)
         } finally {
-            controller.discoveryRows = original
-            controller.bundledPicks = []
-            controller.discoveryBusy = false
-            controller.refreshRequests = 0
-            home.heldBatch = original.slice(0, 6)
-            home.prefetchBudget = 0
+            backend.discoveryRows=original
+            backend.relatedRows=[]
+            home.section="home"
+            wait(25)
+            visible = priorVisible
         }
+    }
+
+    Component {
+        id: fallbackFixture
+        Musea.LiveFeed {
+            scope: "all"
+            full: true
+            waitingForDaily: false
+            daily: [{title:"推荐甲",author:"艺人甲",provider:"qqmusic"}, {title:"推荐乙",author:"艺人乙",provider:"netease"}]
+            controller: QtObject {
+                property var musicSources: [{id:"qqmusic"},{id:"netease"}]
+                property bool biliActive: true
+                property var discoveryRows: []
+                property var bundledPicks: []
+                property int calls: 0
+                property var queries: ({})
+                function liveHistory() {return "{}"}
+                function saveLiveHistory(value) {}
+                function selectFeed(json) {
+                    const input=JSON.parse(json)
+                    const history=input.history
+                    const rows=history.complete ? [] : input.pool.slice(0,12)
+                    return JSON.stringify({rows,history:{complete:rows.length===12}})
+                }
+                function browseMusic(id,kind,key) {queries[id]=JSON.parse(key);return ++calls}
+                signal catalogReady(int request,string id,string kind,var rows,string error)
+            }
+        }
+    }
+    function test_native_video_priority_and_audio_fill() {
+        const prior = visible
+        visible = true
+        const feed = createTemporaryObject(fallbackFixture,this)
+        try {
+            tryVerify(() => feed.fetching)
+            const api=feed.controller
+            api.catalogReady(feed.pending.bilibili,"bilibili","live",[],"HTTP 412")
+            for (const id of ["qqmusic","netease"]) {
+                const rows = type => Array.from({length:9},(_,i) => ({
+                    id:type+i, provider:id, key:id+":"+type+i, title:id+type+i+" (Live)",
+                    cover:id+type+i,author:id+type+i
+                }))
+                api.catalogReady(feed.pending[id],id,"live",rows("audio"),"")
+                api.catalogReady(feed.pending["mv:"+id],id,"liveVideos",rows("mv:"),"")
+            }
+            compare(feed.rows.length,12)
+            verify(feed.rows.some(feed.isVideo))
+            verify(feed.rows.some(r=>!feed.isVideo(r)))
+        } finally {visible=prior}
+    }
+
+    function test_live_search_rejection_uses_both_signed_in_catalogs() {
+        const prior = visible
+        visible = true
+        const feed = createTemporaryObject(fallbackFixture, this)
+        try {
+            tryVerify(() => feed.fetching)
+            const api = feed.controller
+            compare(api.queries.bilibili.songs[0].title,"推荐甲")
+            compare(api.queries.qqmusic.songs.length,1)
+            compare(api.queries.netease.songs[0].artist,"艺人乙")
+            api.catalogReady(feed.pending.bilibili,"bilibili","live",[],"HTTP 412")
+            for (const id of ["qqmusic","netease"]) {
+                const items=Array.from({length:16},(_,i)=>({
+                    provider:id, bvid:"", key:id+":"+i, author:"艺人"+i, title:"曲目"+i+" (Live)", cover:"cover"+i
+                }))
+                api.catalogReady(feed.pending[id],id,"live",items,"")
+                api.catalogReady(feed.pending["mv:"+id],id,"liveVideos",[],"")
+            }
+            compare(feed.rows.length,12)
+            verify(feed.rows.every(r => !feed.isVideo(r)))
+            const shown=feed.rows.map(r=>r.key)
+            feed.next()
+            verify(!feed.pending.bilibili)
+            for(let i=0;i<2;++i) for(const id of ["qqmusic","netease"]) {
+                api.catalogReady(feed.pending[id],id,"live",[],"error")
+                api.catalogReady(feed.pending["mv:"+id],id,"liveVideos",[],"error")
+            }
+            compare(feed.displayRows.map(r=>r.key),shown)
+            verify(!!feed.notice)
+        } finally {visible=prior}
     }
 
     function test_artistCardsRotateAndSearchTheDisplayedArtist() {
@@ -244,7 +381,7 @@ TestCase {
         try {
             home.dayNumber = 0
             compare(extras.artists.length, 25)
-            compare(findChild(extras, "artistHeading").text, "找艺人与音乐 UP 主")
+            compare(findChild(extras, "artistHeading").text, "音乐 UP 主")
             const next = findChild(extras, "nextArtistPage")
             verify(next)
             const first = findChild(extras, "artistTile")
@@ -328,7 +465,7 @@ TestCase {
             tryVerify(() => {
                 const tile = findChild(home, "featuredTile")
                 return tile && tile.height === hero.height && tile.width > 0
-                    && hero.x + hero.width + 3 * (16 + tile.width) <= reel.width
+                    && Math.abs(hero.width - tile.width) <= 1 && hero.x + hero.width + 3 * (16 + tile.width) <= reel.width + 3
             })
             const tile = findChild(home, "featuredTile")
             compare(hero.y, tile.y)

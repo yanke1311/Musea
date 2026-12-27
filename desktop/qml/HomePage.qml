@@ -5,71 +5,47 @@ import QtQuick.Effects
 
 Item {
     id: home
+    property string section: "home"
+    signal requestAccount(Item source)
+    readonly property bool connected: controller.biliActive === true || feed.sources.length > 0
+    readonly property bool creatorsOnly: section === "creators"
+    signal openVideo()
     signal showParts(string bvid, string title, Item source)
     required property QtObject controller
     property bool motionEnabled: true
     Theme { id: theme }
-    readonly property var picks: controller.discoveryRows
-    readonly property var tracks: (controller.relatedRows.length ? controller.relatedRows : picks)
-        .filter(row => !featuredBatch.some(card => card.bvid === row.bvid)).slice(0, 12)
+    readonly property var picks: controller.biliActive ? controller.discoveryRows : []
+    readonly property bool music: feed.sources.length > 0
+    readonly property bool liveOnly: section === "live" || section === "source:bilibili"
+    readonly property bool showLive: (hasVideo || (controller.musicSources ?? []).length > 0) && (liveOnly || section === "home") && !feed.detail
+    readonly property var tracks: (music || liveOnly ? [] : controller.relatedRows.length ? controller.relatedRows : picks)
+        .filter(row => connected && !bundledIds.has(row.bvid) && !featuredBatch.some(card => card.bvid === row.bvid)).slice(0, 12)
     property int localHour: new Date().getHours()
     readonly property string greeting: localHour < 5 ? "夜深了" : localHour < 11 ? "早上好"
                                         : localHour < 14 ? "中午好" : localHour < 18 ? "下午好" : "晚上好"
-    readonly property string accountName: controller.accountName ?? ""
+    readonly property string accountName: controller.displayName ?? controller.accountName ?? ""
     property int dayNumber: calendarDay(new Date())
-    readonly property int batchSize: 6
-    property var recentPicks: []
-    property var heldBatch: null
-    property bool awaitingOnline: false
-    property int prefetchBudget: 2
-    readonly property var bundledIds: new Set((controller.bundledPicks ?? []).map(row => row.bvid))
-    readonly property var featuredBatch: heldBatch ?? []
-    readonly property int onlineReserve: picks.filter(row =>
-        !bundledIds.has(row.bvid) && !recentPicks.includes(row.bvid)).length
-
-    function nextBatch() {
-        awaitingOnline = false
-        const batch = controller.homeBatch(featuredBatch)
-        if (!batch.rows.length) return
-        recentPicks = batch.recent
-        heldBatch = batch.rows
-        prefetchBudget = 2
+    readonly property bool hasVideo: controller.biliActive === true
+    readonly property bool refreshing: live.loading
+    function refresh() {
+        if (!liveOnly && music) feed.refresh()
+        if (showLive && !live.loading) live.next()
     }
-
-    Component.onCompleted: {
-        nextBatch()
-        awaitingOnline = featuredBatch.every(row => bundledIds.has(row.bvid))
+    readonly property var bundledIds: live.bundled
+    readonly property var featuredBatch: showLive ? live.displayRows : []
+    LiveFeed {
+        id: live
+        objectName: "liveFeed"
+        visible: home.showLive
+        controller: home.controller
+        daily: feed.daily
+        full: home.liveOnly
+        videoOnly: home.section === "source:bilibili"
+        scope: [home.hasVideo,feed.activeKey,feed.selected,videoOnly].join("/")
+        waitingForDaily: home.music && feed.pending("daily")
     }
-    onPicksChanged: {
-        if (awaitingOnline && picks.some(row => !bundledIds.has(row.bvid))) nextBatch()
-    }
-
-    Timer {
-        interval: 4000
-        running: home.visible && home.onlineReserve < home.batchSize * 2
-            && home.prefetchBudget > 0 && !home.controller.discoveryBusy
-        onTriggered: {
-            home.prefetchBudget--
-            home.controller.refreshDiscovery()
-        }
-    }
+    onSectionChanged: if (scroll.contentItem) scroll.contentItem.contentY = 0
     readonly property var featured: featuredBatch[0] || null
-    readonly property var featuredTiles: {
-        const candidates = featuredBatch.slice(1)
-        const seen = new Set(featured ? [featured.author] : [])
-        const varied = []
-        const repeated = []
-        for (const row of candidates) {
-            if (seen.has(row.author)) repeated.push(row)
-            else {
-                seen.add(row.author)
-                varied.push(row)
-            }
-        }
-        return varied.concat(repeated)
-    }
-
-    // B 站标题常在汉字间插空格，展示时收紧以避免hero区孤行换行
     function tidyTitle(title) {
         const cjk = "一-鿿　-〿！＂＇（）＊＋，－．／：；＜＝＞？＠［＼］＾＿｀｛｜｝～＂“”‘’《》〔〕【】\""
         return title.replace(new RegExp("([" + cjk + "]) +(?=[" + cjk + "])", "g"), "$1").trim()
@@ -85,7 +61,7 @@ Item {
         const today = calendarDay(now)
         if (today !== dayNumber) {
             dayNumber = today
-            nextBatch()
+            live.next()
         }
     }
 
@@ -152,8 +128,29 @@ Item {
         }
     }
 
+    ColumnLayout {
+        anchors.centerIn: parent
+        visible: !home.connected
+        spacing: 16
+        LineIcon { Layout.alignment: Qt.AlignHCenter; width: 44; height: 44; name: "music"; color: theme.accentDeep }
+        Label {
+            Layout.alignment: Qt.AlignHCenter
+            text: home.controller.loginState === "restoring" ? "正在恢复登录…" : "想听点什么？"
+            font.pixelSize: 27; font.weight: Font.Bold; color: theme.text1
+        }
+        Label { Layout.alignment: Qt.AlignHCenter; text: "登录音乐平台，发现喜欢的音乐和现场。"; color: theme.text2 }
+        MuseaButton {
+            id: connectButton
+            objectName: "connectSource"
+            Layout.alignment: Qt.AlignHCenter
+            text: "管理平台账号"
+            emphasis: "primary"
+            onClicked: home.requestAccount(connectButton)
+        }
+    }
     ScrollView {
         id: scroll
+        visible: home.connected
         anchors.fill: parent
         contentWidth: availableWidth
         clip: true
@@ -169,20 +166,35 @@ Item {
                 Layout.topMargin: 12
                 spacing: theme.compactDensity ? 14 : 20
                 Label {
+                    visible: !home.music || home.liveOnly
                     objectName: "homeGreeting"
                     Layout.fillWidth: true
-                    text: home.accountName ? home.greeting + "，" + home.accountName + "。" : home.greeting + "。"
+                    text: home.creatorsOnly ? "音乐 UP 主" : home.section === "live" ? "音乐现场" : home.section === "source:bilibili" ? "哔哩哔哩" : home.accountName ? home.greeting + "，" + home.accountName : home.greeting
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
                     font.pixelSize: sections.width < 560 ? 27 : 33
                     font.weight: Font.Bold
                     color: theme.text1
                 }
+                MusicCatalog {
+                    id: feed
+                    controller: home.controller
+                    section: home.creatorsOnly || home.section.startsWith("source:") ? home.section : "home"
+                    heading: home.creatorsOnly ? (home.hasVideo ? "艺人与 UP 主" : "艺人") :
+                        home.section === "source:netease" ? "网易云音乐" : home.section === "source:qqmusic" ? "QQ 音乐" :
+                        home.accountName ? home.greeting + "，" + home.accountName : home.greeting
+                    visible: home.music && !home.liveOnly
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 1
+                    onSearch: name => home.trySearch(name)
+                    onDetailChanged: if (scroll.contentItem) scroll.contentItem.contentY = 0
+                }
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 12
+                    visible: home.showLive
                     Label {
-                        text: home.localHour < 5 || home.localHour >= 18 ? "今晚的推荐" : "今天的推荐"
+                        text: home.section === "live" ? "为你精选" : "音乐现场"
                         font.pixelSize: theme.title
                         font.weight: Font.Bold
                         color: theme.text1
@@ -201,277 +213,92 @@ Item {
                     Item { Layout.fillWidth: true }
                     MuseaButton {
                         objectName: "nextFeatured"
-                        visible: home.featuredBatch.length > 0
-                        text: "换一批"
-                        onClicked: {
-                            home.nextBatch()
-                            reel.targetX = 0
-                        }
+                        text: live.loading ? "更新中…" : home.featured ? "换一批" : "重新获取"
+                        enabled: !live.loading
+                        onClicked: live.next()
                     }
                 }
-                Item {
+                Label {
+                    Layout.fillWidth: true
+                    visible: home.showLive && !live.loading && (!!live.notice || !home.featured)
+                    text: live.notice || home.controller.discoveryError || "暂时没有可展示的现场"
+                    color: theme.text2
+                    wrapMode: Text.Wrap
+                }
+                GridLayout {
                     id: reel
                     objectName: "featuredReel"
-                    readonly property int heroWidth: Math.min(380, Math.floor(width * 0.39))
-                    readonly property int coverSize: Math.max(1, Math.floor((width - heroWidth - 48) / 3))
-                    readonly property int step: coverSize + spacing
-                    readonly property int spacing: 16
+                    visible: home.showLive && (live.loading || !!home.featured)
                     Layout.fillWidth: true
-                    implicitHeight: coverSize + Math.max(50, theme.body + theme.caption + 24)
-
-                    ItemDelegate {
-                        id: hero
-                        objectName: "featuredHero"
-                        width: reel.heroWidth
-                        height: reel.implicitHeight
-                        enabled: home.featured !== null && !home.controller.busy
-                        padding: 0
-                        Accessible.name: "主推 · 查看选集：" + (home.featured?.title || "")
-                        onClicked: if (home.featured) home.showParts(home.featured.bvid, home.featured.title, hero)
-                        background: Item {}
-                        contentItem: Item {
-                            id: heroContent
-                            readonly property int inset: width < 300 ? 14 : 20
-                            Rectangle {
-                                anchors.fill: parent
-                                color: theme.record
-                                radius: theme.radiusCard
-                                layer.enabled: true
-                                layer.effect: MultiEffect {
-                                    maskEnabled: true
-                                    maskSource: heroMask
-                                    autoPaddingEnabled: false
-                                    maskThresholdMin: 0.5
-                                    maskSpreadAtMin: 1
+                    columns: width >= 675 ? 4 : 2
+                    columnSpacing: 16
+                    rowSpacing: 16
+                    Repeater {
+                        model: live.loading && !live.preview.length ? live.size : home.featuredBatch.length
+                        delegate: ItemDelegate {
+                            id: liveTile
+                            required property int index
+                            readonly property var modelData: home.featuredBatch[index] || ({})
+                            readonly property bool waiting: !modelData.bvid && !modelData.key
+                            readonly property bool video: live.isVideo(modelData)
+                            function play() {
+                                if (modelData.bvid) home.controller.playResult(modelData.bvid)
+                                else {
+                                    home.controller.playSongs([modelData])
+                                    if (video) home.openVideo()
                                 }
-                                Image {
-                                    anchors.fill: parent
-                                    source: home.featured?.cover || ""
-                                    sourceSize.width: 900
-                                    asynchronous: !String(source).startsWith("file:")
-                                    fillMode: Image.PreserveAspectCrop
-                                    opacity: status === Image.Ready ? 1 : 0
-                                    scale: home.motionEnabled && hero.hovered ? 1.035 : 1
-                                    Behavior on scale { enabled: home.motionEnabled; NumberAnimation { duration: 380; easing.type: Easing.OutCubic } }
-                                    Behavior on opacity { enabled: home.motionEnabled; NumberAnimation { duration: 220 } }
-                                }
-                                Rectangle {
-                                    anchors.fill: parent
-                                    gradient: Gradient {
-                                        GradientStop { position: 0; color: "#48091013" }
-                                        GradientStop { position: 0.36; color: "#54091013" }
-                                        GradientStop { position: 0.72; color: "#ca090e12" }
-                                        GradientStop { position: 1; color: "#ec090e12" }
+                            }
+                            objectName: index === 0 ? "featuredHero" : "featuredTile"
+                            Layout.preferredWidth: (reel.width - (reel.columns - 1) * 16) / reel.columns
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Math.floor(liveTile.Layout.preferredWidth * 9 / 16) + 51
+                            padding: 0
+                            enabled: !waiting && !home.controller.busy
+                            Accessible.name: waiting ? "加载中" : (modelData.bvid ? "查看选集：" : video ? "播放现场视频：" : "播放现场音频：") + modelData.title
+                            onClicked: modelData.bvid ? home.showParts(modelData.bvid, modelData.title, liveTile) : play()
+                            background: SkeletonRows { visible: liveTile.waiting; kind: "card"; count: 1; imageHeight: Math.floor(liveTile.Layout.preferredWidth * 9 / 16) }
+                            contentItem: ColumnLayout {
+                                opacity: liveTile.waiting ? 0 : 1
+                                Behavior on opacity {enabled:home.motionEnabled;NumberAnimation{duration:180}}
+                                spacing: 6
+                                Item {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: Math.floor(liveTile.Layout.preferredWidth * 9 / 16)
+                                    Artwork { anchors.fill: parent; source: liveTile.modelData.cover || ""; radius: theme.radiusCover }
+                                    Label {
+                                        anchors { top: parent.top; right: parent.right; margins: 7 }
+                                        visible: text.length > 0
+                                        text: liveTile.waiting ? "" : liveTile.video ? (liveTile.modelData.duration || "现场视频") : "现场音频"
+                                        font.pixelSize: 11; color: "white"; padding: 4
+                                        background: Rectangle { radius: 9; color: "#78000000" }
                                     }
-                                }
-                            }
-                            Rectangle {
-                                id: heroMask
-                                anchors.fill: parent
-                                radius: theme.radiusCard
-                                visible: false
-                                layer.enabled: true
-                            }
-                            Rectangle {
-                                anchors.fill: parent
-                                radius: theme.radiusCard
-                                color: "transparent"
-                                border.width: hero.visualFocus ? 2 : 1
-                                border.color: hero.visualFocus ? "white" : "#18000000"
-                            }
-                            Label {
-                                anchors.left: parent.left
-                                anchors.top: parent.top
-                                anchors.margins: heroContent.inset
-                                text: hero.hovered || hero.visualFocus ? "查看选集  ›" : "主推"
-                                font.pixelSize: theme.caption
-                                font.weight: Font.DemiBold
-                                font.letterSpacing: 1
-                                color: "white"
-                                padding: 4
-                                leftPadding: 10
-                                rightPadding: 10
-                                background: Rectangle { radius: height / 2; color: "#850c1214"; border.color: "#38ffffff" }
-                            }
-                            Column {
-                                anchors.left: parent.left
-                                anchors.bottom: parent.bottom
-                                anchors.margins: heroContent.inset
-                                width: heroPlay.x - x - 12
-                                spacing: 5
-                                Label {
-                                    width: parent.width
-                                    text: home.featured ? home.tidyTitle(home.featured.title) : "音乐精选"
-                                    textFormat: Text.PlainText
-                                    wrapMode: Text.Wrap
-                                    maximumLineCount: 2
-                                    elide: Text.ElideRight
-                                    font.pixelSize: hero.width >= 340 ? 22 : 18
-                                    font.weight: Font.Bold
-                                    color: "white"
+                                    PlayBadge {
+                                        anchors { bottom: parent.bottom; right: parent.right; margins: 9 }
+                                        reveal: liveTile.hovered || liveTile.activeFocus ? 1 : 0
+                                        onClicked: liveTile.play()
+                                    }
                                 }
                                 Label {
-                                    width: parent.width
-                                    text: home.featured?.author || ""
+                                    Layout.fillWidth: true
+                                    text: home.tidyTitle(liveTile.modelData.title || " ")
                                     textFormat: Text.PlainText
                                     elide: Text.ElideRight
-                                    color: "#deffffff"
-                                    font.pixelSize: theme.caption
+                                    font.weight: Font.DemiBold; font.pixelSize: theme.body
+                                    color: liveTile.hovered ? theme.accentDeep : theme.text1
                                 }
-                            }
-                            PlayBadge {
-                                id: heroPlay
-                                anchors.right: parent.right
-                                anchors.bottom: parent.bottom
-                                anchors.margins: heroContent.inset
-                                implicitWidth: hero.width >= 340 ? 44 : 38
-                                implicitHeight: implicitWidth
-                                reveal: home.featured && !home.controller.busy ? 1 : 0
-                                onClicked: if (home.featured) home.controller.playResult(home.featured.bvid)
-                            }
-                        }
-                    }
-                    Item {
-                        anchors.left: hero.right
-                        anchors.leftMargin: reel.spacing
-                        anchors.right: parent.right
-                        height: parent.height
-
-                        Flickable {
-                            id: track
-                            anchors.fill: parent
-                            clip: true
-                            interactive: false
-                            pixelAligned: true
-                            contentX: reel.targetX
-                            contentWidth: featuredRow.width
-                            contentHeight: height
-                            Behavior on contentX {
-                                enabled: home.motionEnabled
-                                NumberAnimation { duration: 320; easing.type: Easing.OutCubic }
-                            }
-                            RowLayout {
-                                id: featuredRow
-                                spacing: 16
-                                Repeater {
-                                    model: home.featuredTiles
-                                    delegate: ItemDelegate {
-                                        id: feature
-                                        required property var modelData
-                                        required property int index
-                                        objectName: "featuredTile"
-                                        Layout.preferredWidth: reel.coverSize
-                                        Layout.preferredHeight: reel.implicitHeight
-                                        Layout.alignment: Qt.AlignTop
-                                        padding: 0
-                                        enabled: !home.controller.busy
-                                        onClicked: home.showParts(modelData.bvid, modelData.title, feature)
-                                        Accessible.name: "查看选集：" + modelData.title
-                                        background: Rectangle {
-                                            radius: theme.radiusCard
-                                            color: "transparent"
-                                            border.width: feature.visualFocus ? 1 : 0
-                                            border.color: theme.accentDeep
-                                        }
-                                        contentItem: Item {
-                                            Item {
-                                                id: tileCover
-                                                width: parent.width
-                                                height: width
-                                                Artwork {
-                                                    anchors.fill: parent
-                                                    radius: 12
-                                                    source: feature.modelData.cover
-                                                    transform: Translate {
-                                                        y: home.motionEnabled && feature.hovered ? -2 : 0
-                                                        Behavior on y { enabled: home.motionEnabled; NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
-                                                    }
-                                                }
-                                                PlayBadge {
-                                                    anchors.right: parent.right
-                                                    anchors.rightMargin: 8
-                                                    anchors.bottom: parent.bottom
-                                                    anchors.bottomMargin: 8
-                                                    reveal: (feature.hovered || feature.activeFocus || activeFocus) && !home.controller.busy ? 1 : 0
-                                                    onClicked: home.controller.playResult(feature.modelData.bvid)
-                                                }
-                                            }
-                                            Column {
-                                                spacing: 4
-                                                y: tileCover.height + 7
-                                                width: parent.width
-                                                Label { width: parent.width; text: feature.modelData.title; textFormat: Text.PlainText; elide: Text.ElideRight; color: theme.text1; font.pixelSize: theme.body; font.weight: Font.Medium; renderType: Text.QtRendering }
-                                                Label { width: parent.width; text: feature.modelData.author; textFormat: Text.PlainText; elide: Text.ElideRight; color: theme.text2; font.pixelSize: theme.caption; renderType: Text.QtRendering }
-                                            }
-                                        }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 5
+                                    SourceBadge { provider: liveTile.modelData.provider || "bilibili"; Layout.preferredWidth: 15; Layout.preferredHeight: 15 }
+                                    Label {
+                                        Layout.fillWidth: true
+                                        elide: Text.ElideRight; textFormat: Text.PlainText
+                                        text: liveTile.modelData.author || ""
+                                        color: theme.text2; font.pixelSize: theme.caption
                                     }
                                 }
                             }
                         }
-                        Repeater {
-                            model: [-1, 1]
-                            delegate: ToolButton {
-                                id: arrow
-                                required property int modelData
-                                readonly property int limit: Math.max(0, track.contentWidth - track.width)
-                                anchors.verticalCenter: parent.top
-                                anchors.verticalCenterOffset: reel.coverSize / 2
-                                x: modelData < 0 ? 7 : parent.width - width - 7
-                                width: 34
-                                height: 34
-                                padding: 0
-                                text: modelData < 0 ? "上一张推荐" : "下一张推荐"
-                                visible: limit > 1 && enabled
-                                enabled: modelData < 0 ? reel.targetX > 0 : reel.targetX < limit
-                                onClicked: reel.targetX = Math.max(0, Math.min(limit, reel.targetX + modelData * reel.step))
-                                contentItem: Item {
-                                    LineIcon {
-                                        anchors.centerIn: parent
-                                        name: arrow.modelData < 0 ? "back" : "forward"
-                                        color: "#193129"
-                                        width: 16
-                                        height: 16
-                                    }
-                                }
-                                background: Rectangle {
-                                    radius: width / 2
-                                    color: "#ccffffff"
-                                    border.color: "#e6ffffff"
-                                    Rectangle {
-                                        id: arrowMask
-                                        anchors.fill: parent
-                                        radius: width / 2
-                                        visible: false
-                                        layer.enabled: true
-                                    }
-                                    ShaderEffectSource {
-                                        anchors.fill: parent
-                                        sourceItem: track
-                                        sourceRect: Qt.rect(arrow.x, arrow.y, width, height)
-                                        visible: false
-                                        id: arrowSample
-                                    }
-                                    MultiEffect {
-                                        anchors.fill: parent
-                                        source: arrowSample
-                                        maskEnabled: true
-                                        maskSource: arrowMask
-                                        blurEnabled: true
-                                        blurMax: 16
-                                        blur: 0.85
-                                        opacity: arrow.hovered ? 0.15 : 0.28
-                                        autoPaddingEnabled: false
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    property real targetX: 0
-                    onWidthChanged: targetX = 0
-                    Connections {
-                        target: home
-                        function onFeaturedBatchChanged() { reel.targetX = 0 }
                     }
                 }
                 ColumnLayout {
@@ -479,7 +306,7 @@ Item {
                     Layout.fillWidth: true
                 }
                 Label {
-                    visible: home.tracks.length > 0
+                    visible: home.showLive && home.tracks.length > 0
                     text: home.controller.relatedRows.length ? "相关推荐" : "更多音乐视频"
                     font.pixelSize: theme.title
                     font.weight: Font.DemiBold
@@ -487,6 +314,7 @@ Item {
                 }
                 GridLayout {
                     Layout.fillWidth: true
+                    visible: home.showLive && home.tracks.length > 0
                     columns: width >= 680 ? 3 : 2
                     rowSpacing: 4
                     columnSpacing: 24
@@ -547,6 +375,8 @@ Item {
                     Layout.fillWidth: true
                     controller: home.controller
                     letterSlot: letterSlot
+                    artistsOnly: home.section !== "home" || !!feed.detail
+                    showArtists: !home.music && !home.liveOnly
                     dayNumber: home.dayNumber
                     motionEnabled: home.motionEnabled
                     onSearch: keyword => home.trySearch(keyword)

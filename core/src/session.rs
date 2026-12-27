@@ -1,8 +1,9 @@
 //! 播放会话与队列：Rust 是唯一的推进者。
 //! 三种身份严格分离：
-//!   - 曲目      = (bvid, cid)
+//!   - 曲目      = TrackKey（来源插件 + 该平台的资源 ID）
 //!   - 队列条目  = entry_id（一次入队）
 //!   - 播放会话  = session_id（一次切歌）
+//!
 //! 回执必须携带 session_id；旧会话的结果不能推进当前队列。
 
 use crate::error::Error;
@@ -32,15 +33,56 @@ impl PlayOrder {
     }
 }
 
+/// 歌曲唯一身份：来源插件 ID + 该平台内不透明的资源 ID。
+/// `source_id` 只由对应插件解释（B 站为 `BV 号:CID`），Core 不拆分、不推断。
+/// 统一用字符串：兼容数字/组合标识，也避开 QML 与 JS 的大整数精度问题。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TrackKey {
+    pub provider: String,
+    pub source_id: String,
+}
+
+impl TrackKey {
+    pub fn new(provider: &str, source_id: impl Into<String>) -> Self {
+        Self { provider: provider.to_owned(), source_id: source_id.into() }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let (provider, source_id) = value.split_once(':')?;
+        (crate::provider::is_builtin(provider) && !source_id.is_empty()).then(|| Self { provider: provider.to_owned(), source_id: source_id.to_owned() })
+    }
+}
+
+/// 统一歌曲模型。平台特有字段留在各插件内部；这里只有跨平台稳定的展示字段。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Track {
-    pub bvid: String,
-    pub cid: u64,
+    pub key: TrackKey,
     pub title: String,
-    /// 视频本身的标题。多分 P 时 title 是「视频标题 · 分 P 名」；从本地数据恢复时可能未知。
-    pub video_title: Option<String>,
+    /// 适合展示的创作者名称（B 站为 UP 主，音乐平台为歌手）。
     pub artist: String,
     pub cover: String,
+    /// 所属合集：音乐平台为专辑，B 站多分 P 视频为视频标题；没有时为空。
+    pub album: Option<String>,
+    pub duration_ms: Option<u64>,
+}
+
+/// 跨端传递用的单一字符串：`provider:source_id`（按第一个冒号拆分）。
+impl std::fmt::Display for TrackKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.provider, self.source_id)
+    }
+}
+
+impl Track {
+    /// 歌曲卡片上的展示行：歌手与合集，缺哪个省哪个。
+    pub fn detail_line(&self) -> String {
+        match (&self.album, self.artist.is_empty()) {
+            (Some(album), true) => album.clone(),
+            (Some(album), false) if album != &self.title => format!("{} · {}", self.artist, album),
+            (_, false) => self.artist.clone(),
+            (_, true) => String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +124,8 @@ pub enum Intent {
 
 #[derive(Debug, Clone, Default)]
 pub struct Session {
+    // 仅影响可见队列与导航；持久化仍使用完整队列，退出账号不会改变原索引。
+    sources: Option<Arc<HashSet<String>>>,
     queue: Arc<Vec<QueueItem>>,
     play_order: PlayOrder,
     shuffled_ids: Arc<Vec<u64>>,
@@ -112,6 +156,20 @@ impl Session {
         self.message.clear();
         self.set_play_order(self.play_order);
     }
+
+    pub(crate) fn set_sources(&mut self, sources: HashSet<String>) {
+        self.sources = Some(Arc::new(sources));
+    }
+
+    pub(crate) fn visible(&self, track: &Track) -> bool {
+        self.sources.as_ref().is_none_or(|ids| ids.contains(&track.key.provider))
+    }
+
+    pub(crate) fn visible_queue(&self) -> impl Iterator<Item = &QueueItem> {
+        self.queue.iter().filter(|item| self.visible(&item.track))
+    }
+
+    pub(crate) fn suspend(&mut self) { self.stop(false); }
 
     pub fn queue(&self) -> &[QueueItem] { &self.queue }
     pub(crate) fn replace_track(&mut self, entry_id: u64, track: Track) {
@@ -178,7 +236,7 @@ impl Session {
 
     /// 开始播放指定条目：分配新会话，旧会话自动失效。
     pub fn play_entry(&mut self, entry_id: u64) -> Result<Intent, Error> {
-        if !self.queue.iter().any(|e| e.entry_id == entry_id) {
+        if !self.visible_queue().any(|e| e.entry_id == entry_id) {
             return Err(Error::Internal("条目不存在".into()));
         }
         Ok(self.begin(entry_id, true))
@@ -212,15 +270,21 @@ impl Session {
         } else {
             self.current_index()?
         };
-        let target = match index.checked_add_signed(delta).filter(|target| *target < len) {
-            Some(target) => target,
-            None if shuffled || self.play_order == PlayOrder::RepeatAll => {
-                if delta < 0 { len - 1 } else { 0 }
-            }
-            None => return None,
-        };
-        if shuffled { self.shuffled_ids.get(target).copied() }
-        else { self.queue.get(target).map(|item| item.entry_id) }
+        let wrap = shuffled || self.play_order == PlayOrder::RepeatAll;
+        let mut at = index;
+        for _ in 1..len {
+            at = match at.checked_add_signed(delta).filter(|i| *i < len) {
+                Some(i) => i,
+                None if wrap => if delta < 0 { len - 1 } else { 0 },
+                None => return None,
+            };
+            let row = if shuffled {
+                let id = self.shuffled_ids.get(at)?;
+                self.queue.iter().find(|row| row.entry_id == *id)?
+            } else { &self.queue[at] };
+            if self.visible(&row.track) { return Some(row.entry_id); }
+        }
+        None
     }
 
     pub fn has_next(&self) -> bool { self.neighbor(1).is_some() }
@@ -269,14 +333,14 @@ impl Session {
         }
     }
 
+    /// 与当前曲目资源相同的其他条目。严格按来源资源 ID 去重：不同平台同名歌曲不是同一资源。
     pub fn duplicate_entries(&self) -> HashSet<u64> {
         let mut seen = HashSet::new();
         if let Some(index) = self.current_index() {
-            let current = &self.queue[index].track;
-            seen.insert((current.bvid.as_str(), current.cid));
+            seen.insert(self.queue[index].track.key.clone());
         }
-        self.queue.iter().filter_map(|item| {
-            (self.current != Some(item.entry_id) && !seen.insert((item.track.bvid.as_str(), item.track.cid)))
+        self.visible_queue().filter_map(|item| {
+            (self.current != Some(item.entry_id) && !seen.insert(item.track.key.clone()))
                 .then_some(item.entry_id)
         }).collect()
     }
@@ -321,7 +385,7 @@ impl Session {
         }
         let next = match self.play_order {
             PlayOrder::RepeatOne => self.current,
-            PlayOrder::RepeatAll if self.queue.len() == 1 => self.current,
+            PlayOrder::RepeatAll if self.visible_queue().take(2).count() == 1 => self.current,
             _ => self.neighbor(1),
         };
         match next {
@@ -336,10 +400,43 @@ mod tests {
     use super::*;
 
     fn track(n: u64) -> Track {
-        Track { bvid: format!("BV{n:010}"), cid: n, title: format!("曲{n}"), video_title: None, artist: "UP".into(), cover: String::new() }
+        Track {
+            key: TrackKey::new(crate::provider::ids::BILIBILI, format!("BV{n:010}:{n}")),
+            title: format!("曲{n}"), artist: "UP".into(), cover: String::new(), album: None, duration_ms: None,
+        }
     }
     fn start(intent: Intent) -> (u64, u64) {
         match intent { Intent::Start { session, entry_id, .. } => (session, entry_id), other => panic!("期望 Start，得到 {other:?}") }
+    }
+
+    /// 不同平台的同一字符串 ID 是不同资源；同一平台同一 ID 才算重复。
+    #[test]
+    fn track_key_distinguishes_providers_and_round_trips() {
+        let a = TrackKey::new("netease", "123");
+        let b = TrackKey::new("qqmusic", "123");
+        assert_ne!(a, b);
+        assert_eq!(TrackKey::parse(&a.to_string()), Some(a.clone()));
+        assert_eq!(TrackKey::parse("bilibili:BV1na4y1V7so:36833199198").unwrap().source_id, "BV1na4y1V7so:36833199198");
+        assert_eq!(TrackKey::parse("unknown:1"), None, "未注册的来源不能成为资源键");
+        assert_eq!(TrackKey::parse("netease:"), None);
+        let mut s = Session::new();
+        let mut other = track(1);
+        other.key.provider = "netease".into();
+        s.enqueue(vec![track(1), other]);
+        assert!(s.duplicate_entries().is_empty());
+    }
+
+    #[test]
+    fn detail_line_joins_artist_and_collection_without_repeating_the_title() {
+        let mut track = track(1);
+        track.artist = "UP".into();
+        assert_eq!(track.detail_line(), "UP");
+        track.album = Some("曲1".into());
+        assert_eq!(track.detail_line(), "UP", "合集名与标题相同时不重复展示");
+        track.album = Some("合集".into());
+        assert_eq!(track.detail_line(), "UP · 合集");
+        track.artist.clear();
+        assert_eq!(track.detail_line(), "合集");
     }
 
     #[test]

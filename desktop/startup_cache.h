@@ -21,6 +21,7 @@ public:
     void fetchCover(const QString& source, std::function<void(QString)> complete);
     Section loadSection(const QString& name) const;
     bool saveSection(const QString& name, const Section& section) const;
+    void removeSection(const QString& name) const;
     void prepareSection(const QVariantList& rows, std::function<void(QVariantList)> complete);
     void trim(const QString& currentCover, const QString& accountAvatar = {}) const;
 

@@ -2,6 +2,19 @@ pragma Singleton
 import QtQuick
 
 QtObject {
+    id: palette
+    property bool reduceMotion: false
+    property int skeletonCount: 0
+    property real shimmer: 0
+    property NumberAnimation wave: NumberAnimation {
+        target: palette
+        property: "shimmer"
+        running: palette.skeletonCount > 0 && !palette.reduceMotion
+        from: -0.25; to: 1.25
+        duration: 1800
+        loops: Animation.Infinite
+    }
+    property bool dark: false
     property string themeId: "mint"
     property color customAccent: "#10ce66"
 
@@ -54,9 +67,17 @@ QtObject {
         { id: "red", name: "绯红", window: "#faf4f5", inset: "#f3ebed", accent: "#ef3e55", hover: "#d72e45", ink: "#ffffff", deep: "#bd263c", soft: "#fce3e8", heroLight: "#fff4f6", heroMid: "#f8dce3", heroDeep: "#ed9eae", stage: "#efdae0", record: "#a65e71" }
     ]
     readonly property var colors: {
-        if (themeId === "custom")
-            return customColors
-        const preset = themes.find(option => option.id === themeId) || themes[0]
+        const preset = themeId === "custom" ? customColors : themes.find(option => option.id === themeId) || themes[0]
+        if (dark) {
+            const accent = Qt.color(preset.accent)
+            return Object.assign({}, preset, {
+                window: "#181a1d", inset: "#282c31", deep: mix(accent, 1, 0.51),
+                soft: Qt.tint("#202328", Qt.alpha(accent, 0.2)),
+                heroLight: "#24272b", heroMid: "#292c30", heroDeep: mix(accent, 0, 0.6),
+                stage: Qt.tint("#191d20", Qt.alpha(accent, 0.17))
+            })
+        }
+        if (themeId === "custom") return customColors
         return Object.assign({}, preset, { ink: foreground(Qt.color(preset.accent)), deep: readableDeep(Qt.color(preset.deep)) })
     }
 }

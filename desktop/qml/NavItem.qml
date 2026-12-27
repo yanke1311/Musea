@@ -7,6 +7,7 @@ ItemDelegate {
     Theme { id: theme }
     property string labelText: ""
     required property string symbol
+    property string provider: ""
     property bool isActive: false
 
     Layout.fillWidth: true
@@ -19,7 +20,9 @@ ItemDelegate {
         Item {
             Layout.preferredWidth: 20
             Layout.preferredHeight: 20
+            SourceBadge { anchors.centerIn: parent; provider: nav.provider; visible: !!nav.provider }
             LineIcon {
+                visible: !nav.provider
                 name: nav.symbol
                 anchors.centerIn: parent
                 width: 17

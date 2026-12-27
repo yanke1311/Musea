@@ -1,5 +1,6 @@
 package app.musea.player
 
+import app.musea.player.core.*
 import app.musea.player.playback.NowPlaying
 import app.musea.player.playback.updated
 import app.musea.player.ui.player.activeAt
@@ -8,8 +9,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackTest {
-    private val track = Track("BV1", 5, "合集 · 晚风", "合集", "UP", "")
+    private val track = Track("bilibili", "BV1:5", "合集 · 晚风", "UP", "", "合集", null)
     private val first = Playback(PlayState.PLAYING, 1, 2, track, "", "", 0, 0, false, true, false)
+
+    @Test fun sameIdInAnotherProviderIsNotTheSameTrack() {
+        val now = NowPlaying().updated(first).copy(favorite = true)
+        val switched = now.updated(first.copy(track = track.copy(provider = "qqmusic")))
+        assertFalse(switched.favorite)
+        assertEquals("", switched.track?.bvid)
+    }
+
+    @Test fun musicAndVideoKeysRemainIndependent() {
+        val song = SearchItem("netease", 0u, "42", "netease:42", "Song", "Artist", "", "")
+        val mv = song.copy(id = "mv:42", key = "netease:mv:42", kind = 4u)
+        assertFalse(song.toTrack().toInfo().isMv)
+        assertTrue(mv.toTrack().toInfo().isMv)
+        assertTrue(mv.toTrack().toInfo().bvid.isEmpty())
+        assertEquals("netease:mv:42", mv.toTrack().key)
+        assertThrows(IllegalArgumentException::class.java) { mv.toVideo() }
+        assertThrows(IllegalArgumentException::class.java) { song.copy(provider="qqmusic").toTrack() }
+    }
 
     @Test fun duplicateKeepsFavoriteButChangesQueueIdentity() {
         val now = NowPlaying().updated(first).copy(favorite = true)
@@ -28,7 +47,7 @@ class PlaybackTest {
 
     @Test fun differentPartResetsFavoriteAndPosition() {
         val next = NowPlaying().updated(first).copy(favorite = true, partIndex = 1)
-            .updated(first.copy(track = track.copy(cid = 6)))
+            .updated(first.copy(track = track.copy(sourceId = "BV1:6")))
         assertFalse(next.favorite)
         assertNull(next.partIndex)
     }

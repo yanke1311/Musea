@@ -34,6 +34,86 @@ pub async fn subtitles(account: &BiliSession, bvid: &str, cid: u64) -> Result<ff
     Ok(ffi::Subtitles { status: status.into(), language: language.into(), needs_login: false, lines })
 }
 
+// 平台客户端已把 LRC 规范化成 [mm:ss.mmm]，一行可能对应多个时间点。
+// 保留空白时间点作为上句的结束标记，以便间奏时清空桌面歌词。
+fn timed_text(raw: &str) -> std::collections::BTreeMap<u64, String> {
+    let mut cues = std::collections::BTreeMap::<u64, String>::new();
+    for line in raw.lines() {
+        let mut text = line.trim();
+        let mut starts = Vec::new();
+        while let Some((tag, rest)) = text.strip_prefix('[').and_then(|s| s.split_once(']')) {
+            let Some((minutes, seconds)) = tag.split_once(':') else { break };
+            let Some((seconds, fraction)) = seconds.split_once('.') else { break };
+            let (Ok(m), Ok(s), Ok(ms)) = (minutes.parse::<u64>(), seconds.parse::<u64>(), fraction.parse::<u64>()) else { break };
+            if m >= 100 || s >= 60 || fraction.len() != 3 { break; }
+            starts.push((m * 60 + s) * 1000 + ms);
+            text = rest.trim_start();
+        }
+        if starts.is_empty() { continue; }
+        let decoded = html_escape::decode_html_entities(text);
+        let text = decoded.trim();
+        for start in starts {
+            let value = cues.entry(start).or_default();
+            if !text.is_empty() && !value.lines().any(|existing| existing == text) {
+                if !value.is_empty() { value.push('\n'); }
+                value.push_str(text);
+            }
+        }
+    }
+    cues
+}
+
+fn parse_lrc(raw: &str, translation: &str) -> Vec<crate::provider::LyricLine> {
+    let mut original = timed_text(raw).into_iter().peekable();
+    let mut translations = timed_text(translation);
+    let mut lines = Vec::new();
+    while let Some((start_ms, text)) = original.next() {
+        if text.is_empty() || matches!(text.as_str(), "纯音乐，请欣赏" | "纯音乐，请欣赏。" | "此歌曲为纯音乐，请欣赏") { continue; }
+        let translation = translations.remove(&start_ms).filter(|v| !v.is_empty() && *v != text);
+        lines.push(crate::provider::LyricLine {
+            start_ms, end_ms: original.peek().map(|v| v.0), text, translation,
+        });
+    }
+    lines
+}
+
+pub(crate) fn music_document(raw: &str, translation: &str) -> ffi::Subtitles {
+    let lines: Vec<_> = parse_lrc(raw, translation).into_iter().map(|v| ffi::LyricLine {
+        ms: v.start_ms, end_ms: v.end_ms.unwrap_or(u32::MAX as u64),
+        text: v.text, translation: v.translation.unwrap_or_default(),
+    }).collect();
+    let status = if lines.is_empty() { "当前版本暂无同步歌词" } else { "同步歌词" };
+    ffi::Subtitles { status: status.into(), language: String::new(), needs_login: false, lines }
+}
+
+#[cfg(test)]
+mod music_tests {
+    use super::*;
+
+    #[test]
+    fn lrc_orders_repeats_aligns_translation_and_preserves_breaks() {
+        let rows = parse_lrc("[ti:fixture]\n[00:03.000][00:01.020]one &amp; two\n[00:02.000]\n[00:04.500]end",
+                             "[00:01.020]一二\n[00:03.000]一二\n[00:04.410]不匹配");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].start_ms, 1020);
+        assert_eq!(rows[0].end_ms, Some(2000));
+        assert_eq!(rows[1].text, "one & two");
+        assert_eq!(rows[1].translation.as_deref(), Some("一二"));
+        assert_eq!(rows[1].end_ms, Some(4500));
+        assert_eq!(rows[2].translation, None);
+        assert_eq!(rows[2].end_ms, None);
+    }
+
+    #[test]
+    fn ignores_invalid_tags_and_does_not_duplicate_identical_lines() {
+        let rows = parse_lrc("[00:63.000]bad\n[bad]\n[00:00.000]first\n[00:00.000]first\n[00:00.000]second", "");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "first\nsecond");
+        assert!(parse_lrc("[00:00.000]纯音乐，请欣赏", "").is_empty());
+        assert!(parse_lrc("", "[00:00.000]无原文").is_empty());
+    }
+}
+
 fn unavailable(needs_login: bool) -> ffi::Subtitles {
     let status = if needs_login { "B 站要求登录后查看此分 P 的字幕" } else { "此分 P 没有可用字幕" };
     ffi::Subtitles { status: status.into(), language: String::new(), needs_login, lines: Vec::new() }
@@ -82,7 +162,7 @@ fn parse_cues(body: &Value) -> Vec<ffi::LyricLine> {
             && end > start && !text.is_empty()).then(|| ffi::LyricLine {
                 ms: (start * 1000.0).round() as u64,
                 end_ms: (end * 1000.0).round() as u64,
-                text: text.into(),
+                text: text.into(), translation: String::new(),
             })
     }).collect();
     lines.sort_by_key(|line| line.ms);

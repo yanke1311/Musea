@@ -128,6 +128,7 @@ ColumnLayout {
         Layout.fillWidth: true
         Layout.fillHeight: true
         clip: true
+        SkeletonRows { anchors.fill: parent; kind: "comment"; imageHeight: 36; visible: !!comments.loading && !list.count && comments.thread===null }
         model: comments.rows
         ScrollBar.vertical: MuseaScrollBar {}
         header: CommentRow {
@@ -158,10 +159,11 @@ ColumnLayout {
             color: theme.text2
         }
     }
+    SkeletonRows { Layout.fillWidth: true; count: 1; kind: "comment"; imageHeight: 36; visible: !!comments.loading && (list.count>0 || comments.thread!==null) }
     Label {
         Layout.fillWidth: true
         visible: Boolean(text)
-        text: comments.loading ? "正在读取 B 站评论…" : comments.errorText
+        text: comments.errorText
         textFormat: Text.PlainText
         wrapMode: Text.Wrap
         color: theme.text2

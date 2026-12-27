@@ -9,15 +9,16 @@ Rectangle {
     readonly property alias status: image.status
     antialiasing: true
     radius: palette.radiusCover
-    color: image.status === Image.Ready ? "transparent" : palette.bgInset
+    color: image.status === Image.Ready || image.status === Image.Loading ? "transparent" : palette.bgInset
     Theme { id: palette }
 
+    Skeleton { anchors.fill: parent; radius: artwork.radius; visible: image.status === Image.Loading }
     LineIcon {
         objectName: "coverPlaceholder"
         anchors.centerIn: parent
         name: "music"
         color: artwork.placeholderInk
-        visible: image.status !== Image.Ready
+        visible: image.status === Image.Null || image.status === Image.Error
     }
     Image {
         id: image
@@ -26,7 +27,9 @@ Rectangle {
         asynchronous: !String(source).startsWith("file:")
         fillMode: Image.PreserveAspectCrop
         visible: status === Image.Ready
-        layer.enabled: visible && artwork.radius > 0
+        opacity: visible ? 1 : 0
+        Behavior on opacity { enabled: !ThemePalette.reduceMotion; NumberAnimation { duration: 180 } }
+        layer.enabled: visible && artwork.radius > 0 && GraphicsInfo.api !== GraphicsInfo.Software
         layer.effect: MultiEffect {
             autoPaddingEnabled: false
             maskEnabled: true

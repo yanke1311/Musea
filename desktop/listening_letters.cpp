@@ -86,11 +86,26 @@ bool discussesRecording(const QString& excerpt, const Recording& recording, qint
 }
 
 ListeningLetters::ListeningLetters(StartupCache& cache) : cache_(cache) {
+    timer_.setSingleShot(true);
+    connect(&timer_, &QTimer::timeout, this, &ListeningLetters::refresh);
+}
+
+void ListeningLetters::setEnabled(bool enabled) {
+    if (enabled_ == enabled) return;
+    enabled_ = enabled;
+    ++generation_;
+    if (!enabled) {
+        timer_.stop();
+        pending_.clear();
+        rows_.clear();
+        current_.clear();
+        for (auto* reply : network_.findChildren<QNetworkReply*>()) reply->abort();
+        emit changed();
+        return;
+    }
     const auto cached = cache_.loadSection(section);
     rows_ = cached.rows;
     advance();
-    timer_.setSingleShot(true);
-    connect(&timer_, &QTimer::timeout, this, &ListeningLetters::refresh);
     bool valid = false;
     const auto lastRefresh = cached.seed.toLongLong(&valid);
     const auto age = QDateTime::currentSecsSinceEpoch() - lastRefresh;
@@ -195,7 +210,7 @@ void ListeningLetters::fetchNext() {
                 emit changed();
             }
         }
-        QTimer::singleShot(1000, this, &ListeningLetters::fetchNext);
+        QTimer::singleShot(1000, this, [this, generation = generation_] { if (enabled_ && generation == generation_) fetchNext(); });
     });
 }
 
@@ -205,10 +220,10 @@ void ListeningLetters::request(const QString& path, std::function<void(QJsonObje
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     auto* reply = network_.get(request);
     QTimer::singleShot(8000, reply, [reply] { if (reply->isRunning()) reply->abort(); });
-    connect(reply, &QNetworkReply::finished, this, [reply, complete = std::move(complete)] {
+    connect(reply, &QNetworkReply::finished, this, [this, generation = generation_, reply, complete = std::move(complete)] {
         const auto result = reply->error() == QNetworkReply::NoError
             ? QJsonDocument::fromJson(reply->readAll()).object() : QJsonObject{};
         reply->deleteLater();
-        complete(result);
+        if (enabled_ && generation == generation_) complete(result);
     });
 }

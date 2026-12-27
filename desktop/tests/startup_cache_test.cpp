@@ -33,6 +33,9 @@ int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     if (app.arguments().size() == 2) {
         StartupCache cache(app.arguments().at(1));
+        const auto daily = cache.loadSection("home-qqmusic-daily");
+        check(daily.seed == "account-a" && daily.rows.size() == 1, "music cache survives restart");
+        check(QUrl(daily.rows.first().toMap()["cover"].toString()).isLocalFile(), "music artwork pinned across trim");
         const auto ranking = cache.loadSection(QStringLiteral("music-picks"));
         const auto related = cache.loadSection(QStringLiteral("related"));
         check(ranking.live && ranking.rows.size() == 2, "restore last complete ranking in a fresh process");
@@ -100,8 +103,15 @@ int main(int argc, char** argv) {
         check(cache.saveSection(QStringLiteral("artists"), {artists, {}, {}, true}), "persist an artist without video fields");
         check(cache.loadSection(QStringLiteral("artists")).rows == artists, "restore artist rows");
         for (int i = 0; i < 60; ++i) seedThumbnail(path, QStringLiteral("https://i0.hdslb.com/old-%1.jpg").arg(i));
+        const QString musicCover = "https://y.gtimg.cn/music/photo_new/fixture.jpg";
+        seedThumbnail(path, musicCover);
+        const QVariantList daily{QVariantMap{{"provider","qqmusic"},{"id","42"},{"key","qqmusic:42"},
+            {"title","Test"},{"author","Artist"},{"cover",musicCover}}};
+        check(cache.saveSection("home-qqmusic-daily", {daily,"account-a",{},true}), "cache music without a BV number");
+        check(!cache.saveSection("home-qqmusic-daily", {{}, "account-a",{},true}), "empty result keeps old daily");
+        check(cache.localCover("https://y.gtimg.cn.example.com/invalid.jpg").isEmpty(), "reject unrelated CDN hosts");
         cache.trim(cache.localCover(urls[2]));
-        check(QDir(path).entryList({QStringLiteral("*.jpg")}, QDir::Files).size() == 51, "bound other thumbnails and pin visible covers");
+        check(QDir(path).entryList({QStringLiteral("*.jpg")}, QDir::Files).size() == 52, "bound other thumbnails and pin visible covers");
     }
     const int code = QProcess::execute(app.applicationFilePath(), {path});
     check(code == 0, "reopen original snapshot and artwork in a separate process");

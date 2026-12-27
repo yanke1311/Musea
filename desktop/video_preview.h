@@ -13,7 +13,7 @@ class VideoPreview final : public QObject {
 public:
     explicit VideoPreview(QObject* parent = nullptr);
     bool ready() const { return ready_; }
-    void setMaster(QMediaPlayer* master);
+    void setMaster(QMediaPlayer* master, bool direct = false);
     void setSource(const QUrl& source);
     Q_INVOKABLE void attachSink(QObject* sink);
 
@@ -26,6 +26,8 @@ private:
     void setReady(bool value);
     QMediaPlayer player_;
     QVideoSink decoderSink_;
+    QVideoSink directSink_;
+    bool direct_ = false;
     QPointer<QMediaPlayer> master_;
     QPointer<QVideoSink> sink_;
     QTimer tick_;
