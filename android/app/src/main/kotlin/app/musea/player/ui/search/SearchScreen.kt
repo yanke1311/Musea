@@ -89,8 +89,10 @@ class SearchViewModel : ViewModel() {
     private var request: kotlinx.coroutines.Job? = null
 
     private var sources = emptyList<String>()
-    fun sourcesChanged(ids: List<String>) {
-        if (ids == sources) return
+    private var playableOnly = true
+    fun sourcesChanged(ids: List<String>, filtered: Boolean) {
+        if (ids == sources && filtered == playableOnly) return
+        playableOnly = filtered
         sources = ids
         if (_ui.value.source !in ids) _ui.update { it.copy(source = "") }
         if (ids.isEmpty()) clear() else if (_ui.value.searched) submit(_ui.value.query)

@@ -357,6 +357,14 @@ MuseaDialog {
                         SettingCard {
                             visible: dialog.section === 0
                             SettingRow {
+                                label: "只显示可完整播放的歌曲"
+                                SettingSwitch {
+                                    checked: dialog.controller.playableOnly ?? true
+                                    Accessible.name: "只显示可完整播放的歌曲"
+                                    onToggled: dialog.controller.configureProvider("playableOnly", checked ? "on" : "off")
+                                }
+                            }
+                            SettingRow {
                                 label: "播放顺序"
                                 divided: false
                                 SettingChoice {
@@ -682,7 +690,7 @@ MuseaDialog {
                                         wrapMode: Text.Wrap
                                         color: theme.text2
                                         font.pixelSize: theme.caption
-                                        text: !modelData.enabled ? "已停用" : modelData.notice ? "待接入" : modelData.signedIn ? "已登录" : "待登录"
+                                        text: !modelData.enabled ? "已停用" : modelData.notice ? "待接入" : modelData.signedIn ? (modelData.membership || "已登录") : "待登录"
                                     }
                                     SettingSwitch {
                                         checked: modelData.enabled

@@ -19,6 +19,7 @@ internal fun List<SearchItem>.encodeRows() = JSONArray().apply {
         put("author", item.author)
         put("cover", item.cover)
         put("duration", item.duration)
+        put("rank", item.rank.toInt())
         if (item.provider == "bilibili") put("bvid", item.id)
     })
 }
@@ -27,7 +28,7 @@ internal fun JSONArray.decodeRows() = List(length()) { index ->
     val row = getJSONObject(index)
     SearchItem(row.getString("provider"), row.optInt("kind").toUByte(), row.optString("id"),
         row.optString("key"), row.getString("title"), row.optString("author"),
-        row.optString("cover"), row.optString("duration"))
+        row.optString("cover"), row.optString("duration"), row.optInt("rank").toUInt())
 }
 
 /** 每个区块只存最后一次有效元数据。封面仍由 Coil 管理。 */
@@ -47,7 +48,7 @@ internal object HomeCache {
     }
 
     suspend fun save(id: String, section: String, tag: String, rows: List<SearchItem>) = withContext(Dispatchers.IO) {
-        if (tag.isEmpty() || rows.isEmpty()) return@withContext
+        if (tag.isEmpty()) return@withContext
         val data = JSONObject().put("tag", tag).put("rows", rows.take(300).encodeRows()).toString().encodeToByteArray()
         try {
             synchronized(this@HomeCache) {

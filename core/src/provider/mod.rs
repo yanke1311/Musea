@@ -54,6 +54,8 @@ pub trait MusicProvider: Send + Sync {
 /// 但共享这一份进程级状态：设置页改了开关、账号会话登录或退出，所有线程立即看到。
 #[derive(Default)]
 struct Shared {
+    show_restricted: bool,
+    rights: HashMap<String, catalog::Rights>,
     enabled: HashMap<String, bool>,
     accounts: HashMap<String, AccountState>,
     // 搜索和播放分属两个 Worker。只在取快照时持锁，网络请求不占锁。
@@ -129,6 +131,12 @@ impl ProviderRegistry {
         self.shared_mut(|shared| shared.enabled = enabled.clone());
     }
 
+    pub fn playable_only(&self) -> bool { self.shared(|s| !s.show_restricted) }
+
+    pub fn set_playable_only(&self, value: bool) {
+        self.shared_mut(|s| s.show_restricted = !value);
+    }
+
     pub fn is_enabled(&self, id: &str) -> bool {
         self.shared(|shared| shared.enabled.get(id).copied().unwrap_or(true))
     }
@@ -143,7 +151,7 @@ impl ProviderRegistry {
 
     pub fn set_account(&self, id: &str, state: AccountState) {
         self.shared_mut(|shared| {
-            if state != AccountState::SignedIn { shared.sessions.remove(id); }
+            if state != AccountState::SignedIn { shared.sessions.remove(id); shared.rights.remove(id); }
             shared.accounts.insert(id.to_owned(), state);
         });
     }

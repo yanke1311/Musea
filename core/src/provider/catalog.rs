@@ -1,5 +1,7 @@
 //! 目录与扫码会话只归搜索 Worker 持有。凭证不进入 QML、SQLite、媒体代理或日志。
 mod video;
+mod rights;
+pub(super) use rights::Rights;
 use super::{AccountState, Capability, ProviderRegistry, ResourceKind, ids};
 use crate::{credentials, error::Error, ffi};
 use netease_qq_music_api::{
@@ -39,35 +41,120 @@ fn failure(error: MusicClientError) -> Error {
         MusicClientError::TencentLoginFailed => Error::Unsupported(
             "QQ 音乐未确认本次登录，请刷新二维码，用 QQ 音乐 App 重新扫码".into(),
         ),
-        // 0.1.0 丢弃了 LoginServer 的业务码。20279 会返回有效账号和空密钥，
-        // 但不能反推所有空密钥都是设备超限。
+        MusicClientError::LoginBusiness(20279) => Error::Unsupported(
+            "QQ 音乐登录设备可能已满。请在手机 QQ 音乐「设置 → 设备管理」检查后重试。".into(),
+        ),
+        MusicClientError::LoginBusiness(_) => Error::Unsupported(
+            "平台拒绝了本次授权请求，请查看官方 App 的安全验证提示。".into(),
+        ),
+        MusicClientError::LoginField("NCM_SESSION") => Error::Unsupported(
+            "网易云已确认授权，但没有返回有效登录凭证。请检查网易云音乐的设备验证提示。".into(),
+        ),
+        MusicClientError::LoginField("NCM_CSRF") => Error::Unsupported(
+            "网易云未返回完整的校验信息，请重新扫码。".into(),
+        ),
+        MusicClientError::LoginField("NCM_QR") => Error::Unsupported(
+            "网易云创建授权请求时没有返回有效的二维码标识。".into(),
+        ),
+        MusicClientError::LoginField(_) => Error::Unsupported(
+            "QQ 音乐返回了不完整的授权响应，无法解析。".into(),
+        ),
         MusicClientError::InvalidTencentLoginTokenField("musickey") => Error::Unsupported(
             "QQ 音乐未签发登录凭证。请在手机 QQ 音乐「设置 → 设备管理」检查设备数量，若已达上限，移除不用的设备后再扫码。".into(),
         ),
         MusicClientError::InvalidTencentLoginTokenField(_) => Error::Unsupported(
-            "QQ 音乐未返回完整登录信息，请重新扫码".into(),
+            "QQ 音乐未返回有效的账号标识。".into(),
         ),
         MusicClientError::NeteaseLoginTokenInvalid => Error::Unsupported(
-            "网易云音乐未返回完整登录信息，请重新扫码".into(),
+            "网易云未返回完整的续期凭证，请重新授权。".into(),
         ),
         MusicClientError::TencentLoginCanceled => Error::Unsupported("已取消扫码".into()),
-        MusicClientError::NeteaseUnexpectedLoginStatus(code) => {
-            Error::Unsupported(format!("网易云登录未完成（{code}）"))
+        MusicClientError::NeteaseUnexpectedLoginStatus(_) => {
+            Error::Unsupported("网易云未确认登录，请在网易云音乐中检查授权状态。".into())
+        }
+        MusicClientError::TencentMqttLogin(reason) if reason.contains("timed out") => {
+            Error::Network("QQ 音乐扫码通知通道连接超时".into())
+        }
+        MusicClientError::TencentMqttLogin(reason) if reason.contains("subscribe") => {
+            Error::Network("QQ 音乐授权通知订阅失败".into())
         }
         MusicClientError::TencentMqttLogin(_) => {
             Error::Network("QQ 音乐扫码连接中断，请刷新二维码".into())
         }
+        MusicClientError::NetworkError(err) if err.is_status() => {
+            let code = err.status().map(|s|s.as_u16()).unwrap_or_default();
+            let hint = match code {
+                429 => "请求过于频繁，请稍后再试",
+                401 | 403 => "平台拒绝访问，请检查账号状态",
+                500..=599 => "平台服务暂不可用，请稍后再试",
+                _ => "平台未接受本次请求，请稍后重试",
+            };
+            Error::Network(format!("[HTTP_{code}] {hint}"))
+        }
         MusicClientError::NetworkError(err) if err.is_timeout() => {
-            Error::Network("平台响应超时".into())
+            Error::Network("[TIMEOUT] 平台响应超时".into())
         }
         MusicClientError::NetworkError(err) if err.is_decode() => {
             Error::Unsupported("无法解析平台响应，请稍后重试".into())
         }
-        MusicClientError::NetworkError(err) if err.is_connect() => {
-            Error::Network("无法连接平台，请检查网络后重试".into())
+        MusicClientError::NetworkError(err) => {
+            let fallback = if err.is_connect() {
+                "[CONNECT] 无法连接平台"
+            } else if err.is_body() {
+                "[BODY] 接收响应正文时连接中断"
+            } else if err.is_request() {
+                "[REQUEST] 请求发送失败，未收到有效响应头"
+            } else {
+                "[TRANSPORT] 传输中断，未收到完整响应"
+            };
+            Error::Network(transport_reason(&err).unwrap_or(fallback).into())
         }
+        MusicClientError::NeteaseLoginQrCode(_) => Error::Unsupported("网易云授权图片生成失败".into()),
         _ => Error::Network("平台未返回可用结果，请稍后重试".into()),
     }
+}
+
+// Never return the source message itself: it may contain authorization parameters.
+fn transport_reason(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    use std::io::ErrorKind;
+    let mut cause = Some(error);
+    while let Some(e) = cause {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                ErrorKind::ConnectionReset => return Some("[RESET] 连接被重置"),
+                ErrorKind::ConnectionAborted => return Some("[ABORTED] 连接被中止"),
+                ErrorKind::BrokenPipe => return Some("[BROKEN_PIPE] 写入请求时连接已关闭"),
+                ErrorKind::UnexpectedEof => return Some("[EOF] 响应尚未完成，连接已关闭"),
+                ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => return Some("[UNREACHABLE] 网络或目标主机不可达"),
+                ErrorKind::ConnectionRefused => return Some("[REFUSED] 目标拒绝连接"),
+                ErrorKind::TimedOut => return Some("[TIMEOUT] 底层连接超时"),
+                _ => {}
+            }
+        }
+        let reason = e.to_string().to_ascii_lowercase();
+        if reason.contains("certificate") || reason.contains("tls handshake") {
+            return Some("[TLS] 安全连接或证书验证失败，请检查设备时间和网络代理");
+        }
+        if reason.contains("dns") || reason.contains("lookup address") {
+            return Some("[DNS] 无法解析平台域名，请检查网络和 DNS 设置");
+        }
+        if reason.contains("before message completed") || reason.contains("unexpected eof") {
+            return Some("[EOF] 响应尚未完成，连接已关闭");
+        }
+        cause = e.source();
+    }
+    None
+}
+
+fn retry_poll(failures: &mut u8, reason: &str) -> Option<String> {
+    let code = reason.strip_prefix('[')?.split_once(']')?.0;
+    if *failures >= 3 || !matches!(code, "RESET" | "EOF" | "ABORTED" | "BROKEN_PIPE"
+        | "UNREACHABLE" | "TIMEOUT" | "BODY" | "REQUEST" | "TRANSPORT" | "CONNECT" | "DNS"
+        | "HTTP_502" | "HTTP_503" | "HTTP_504") {
+        return None;
+    }
+    *failures += 1;
+    Some("retry".into())
 }
 
 struct Attempt {
@@ -76,6 +163,7 @@ struct Attempt {
     qr: LoginSession<'static>,
     start: Instant,
     confirmed: Option<LoginToken>,
+    poll_failures: u8,
 }
 
 #[derive(Default)]
@@ -119,9 +207,15 @@ impl Catalog {
             qr,
             start: Instant::now(),
             confirmed: None,
+            poll_failures: 0,
         });
         registry.set_account(id, AccountState::SigningIn);
         Ok(image)
+    }
+
+    pub(crate) fn authorization_url(&self, number: u64) -> Option<String> {
+        self.attempt.as_ref().filter(|a| a.number == number && a.confirmed.is_none())
+            .and_then(|a| a.qr.authorization_url())
     }
 
     pub async fn poll(
@@ -137,6 +231,9 @@ impl Catalog {
             return Ok("expired".into());
         }
         let status = tokio::time::timeout(Duration::from_secs(18), a.qr.status()).await;
+        if status.as_ref().is_ok_and(|s| s.is_ok()) {
+            a.poll_failures = 0;
+        }
         match status {
             Ok(Ok(LoginStatus::WaitingScan)) => Ok("waiting".into()),
             Ok(Ok(LoginStatus::WaitingConfirm)) => Ok("scanned".into()),
@@ -145,12 +242,19 @@ impl Catalog {
                 Ok("confirmed".into())
             }
             other => {
-                self.cancel(number, registry);
-                match other {
+                let result = match other {
                     Ok(Err(e)) => Err(failure(e)),
-                    Err(_) => Err(Error::Network("等待确认超时，请刷新二维码".into())),
+                    Err(_) => Err(Error::Network("[TIMEOUT] 等待确认超时".into())),
                     _ => Ok("expired".into()),
+                };
+                // Only NetEase's status query can be repeated without consuming a ticket.
+                if a.id == ids::NETEASE && let Err(Error::Network(reason)) = &result
+                    && let Some(status) = retry_poll(&mut a.poll_failures, reason)
+                {
+                    return Ok(status);
                 }
+                self.cancel(number, registry);
+                result
             }
         }
     }
@@ -188,7 +292,7 @@ impl Catalog {
         if let Ok(profile) = profile(&token).await {
             self.profiles.insert(id.clone(), profile);
         }
-        registry.install_session(id.as_ref(), token);
+        registry.install_session(&id, token).await;
         Ok(id)
     }
 
@@ -232,7 +336,7 @@ impl Catalog {
             return Ok(false);
         }
         self.profiles.insert(id.into(), user);
-        registry.install_session(id.as_ref(), token);
+        registry.install_session(id, token).await;
         Ok(true)
     }
 
@@ -276,8 +380,10 @@ impl Catalog {
             .send()
             .await
             .map_err(failure)?;
+        let mut items = songs(id, result.songs);
+        reg.filter_songs(id, &token, &mut items).await?;
         Ok(ffi::SearchPage {
-            items: songs(id, result.songs),
+            items,
             has_more: result.more,
         })
     }
@@ -300,7 +406,7 @@ impl Catalog {
         let session = reg.session(id, cap)?;
         let token = session.as_ref();
         let auth = reg.authorize(id, token)?;
-        match kind {
+        let mut rows = match kind {
             "videos" | "liveVideos" => {
                 let rows = if kind == "videos" {
                     video::search(id, token, key).await?
@@ -370,7 +476,14 @@ impl Catalog {
                 }
             }
             _ => Err(Error::InvalidInput),
+        }?;
+        if kind == "chart" {
+            for (index, row) in rows.iter_mut().enumerate() { row.rank = index as u32 + 1; }
         }
+        if matches!(kind, "daily" | "live" | "chart" | "playlist") {
+            reg.filter_songs(id, &session, &mut rows).await?;
+        }
+        Ok(rows)
     }
 }
 
@@ -381,11 +494,14 @@ impl ProviderRegistry {
         serde_json::to_vec(token.as_ref()).map_err(|_| Error::Storage("无法编码登录态".into()))
     }
 
-    fn install_session(&self, id: &str, token: LoginToken) {
+    async fn install_session(&self, id: &str, token: LoginToken) {
+        let token=Arc::new(token);
         self.shared_mut(|s| {
-            s.sessions.insert(id.into(), Arc::new(token));
+            s.rights.remove(id);
+            s.sessions.insert(id.into(), token.clone());
             s.accounts.insert(id.into(), AccountState::SignedIn);
         });
+        self.refresh_membership(id, &token).await;
     }
 
     fn session(&self, id: &str, cap: Capability) -> Result<Arc<LoginToken>, Error> {
@@ -610,6 +726,7 @@ fn artwork(url: String) -> String {
 
 fn card(id: &str, key: String, title: String, cover: String) -> ffi::SearchItem {
     ffi::SearchItem {
+        rank: 0,
         provider: id.to_owned(),
         kind: ResourceKind::Playlist.code(),
         id: key,
@@ -749,6 +866,7 @@ fn songs(id: &str, items: Vec<Song>) -> Vec<ffi::SearchItem> {
                 .collect::<Vec<_>>()
                 .join(" / ");
             ffi::SearchItem {
+                rank: 0,
                 provider: id.into(),
                 kind: ResourceKind::Track.code(),
                 key: format!("{id}:{}", song.id),
@@ -762,8 +880,19 @@ fn songs(id: &str, items: Vec<Song>) -> Vec<ffi::SearchItem> {
         .collect()
 }
 
-fn network(_: reqwest::Error) -> Error {
-    Error::Network("目录请求失败，请稍后重试".into())
+fn network(err: reqwest::Error) -> Error {
+    let reason = if let Some(status) = err.status() {
+        format!("[HTTP_{}] 目录服务暂不可用，请稍后重试", status.as_u16())
+    } else if err.is_timeout() {
+        "[TIMEOUT] 请求超时".into()
+    } else if err.is_decode() {
+        "[DECODE] 无法解析平台返回的数据".into()
+    } else if err.is_connect() {
+        "[CONNECT] 无法连接目录服务".into()
+    } else {
+        "[TRANSPORT] 未收到完整的目录响应".into()
+    };
+    Error::Network(reason)
 }
 
 // 仅向当前平台的固定 HTTPS 目录接口发送该平台的登录态，禁止自动重定向。
@@ -785,6 +914,7 @@ fn metadata(token: &LoginToken, url: &'static str) -> Result<reqwest::RequestBui
         .build()
         .map_err(network)?;
     let request = if url == "https://u.y.qq.com/cgi-bin/musicu.fcg"
+        || url.ends_with("/v3/song/detail")
         || url.ends_with("/recommend/songs")
         || url.ends_with("/cloudsearch/pc")
         || url.ends_with("/play/mv/url")
@@ -828,6 +958,9 @@ async fn profile(token: &LoginToken) -> Result<(String, String), Error> {
                 .json::<Value>()
                 .await
                 .map_err(network)?;
+            if data["code"].as_i64().is_some_and(|code| code != 200) {
+                return Err(Error::Unsupported("网易云账号校验失败，请重新登录".into()));
+            }
             data["profile"].take()
         }
         LoginToken::Tencent(t) => {
@@ -934,6 +1067,7 @@ fn track_rows(id: &str, rows: &Value) -> Result<Vec<ffi::SearchItem>, Error> {
                 .or_else(|| row["album"]["picUrl"].as_str())
                 .unwrap_or_default();
             Some(ffi::SearchItem {
+                rank: 0,
                 provider: id.into(),
                 kind: ResourceKind::Track.code(),
                 key: format!("{id}:{key}"),
@@ -1010,6 +1144,7 @@ async fn artist_cards(
         .into_iter()
         .enumerate()
         .map(|(i, name)| ffi::SearchItem {
+            rank: 0,
             provider: id.into(),
             kind: ResourceKind::Artist.code(),
             title: name,
@@ -1111,6 +1246,61 @@ async fn daily(token: &LoginToken) -> Result<Vec<ffi::SearchItem>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires both public login services; does not log in or persist credentials"]
+    fn authorization_links_are_scoped_to_the_current_attempt() {
+        let mut client = crate::new_video_search().unwrap();
+        for (id, host, path, parameter) in [
+            ("netease","","",""),
+            ("qqmusic","y.qq.com","/m/client/qr_code_login/authorize.html","qrcode_id"),
+        ] {
+            let attempt = 123;
+            let image = client.music_login(id, attempt).unwrap();
+            assert!(image.starts_with("data:image/png;base64,"));
+            assert!(client.authorization_url(attempt + 1).is_none());
+            if id == "netease" {
+                assert!(client.authorization_url(attempt).is_none(), "扫码页不能当作手机授权入口");
+            } else {
+                let raw = client.authorization_url(attempt).unwrap();
+                let url = reqwest::Url::parse(&raw).unwrap();
+                assert!(url.scheme() == "https" && url.host_str() == Some(host) && url.path() == path);
+                assert!(url.query_pairs().any(|(k,v)| k == parameter && !v.is_empty()));
+            }
+            assert!(client.music_poll(attempt).unwrap() == "waiting");
+            client.cancel_login(attempt);
+            assert!(client.authorization_url(attempt).is_none());
+        }
+    }
+
+    #[test]
+    fn only_transient_poll_errors_get_three_retries() {
+        let reset = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "private");
+        let reason = transport_reason(&reset).unwrap();
+        let mut count = 0;
+        for fatal in ["[HTTP_403] denied", "[TLS] certificate", "[HTTP_429] limited"] {
+            assert!(retry_poll(&mut count, fatal).is_none());
+        }
+        for _ in 0..3 {
+            assert_eq!(retry_poll(&mut count, reason).as_deref(), Some("retry"));
+        }
+        assert!(retry_poll(&mut count, reason).is_none());
+    }
+
+    #[test]
+    fn login_messages_explain_failures_without_internal_details() {
+        for (error, expected) in [
+            (MusicClientError::LoginBusiness(20279), "设备管理"),
+            (MusicClientError::NeteaseUnexpectedLoginStatus(-462), "未确认登录"),
+            (MusicClientError::LoginField("NCM_SESSION"), "登录凭证"),
+            (MusicClientError::LoginField("NCM_CSRF"), "校验信息"),
+            (MusicClientError::TencentMqttLogin("private-content".into()), "连接中断"),
+        ] {
+            let msg = failure(error).user_message();
+            assert!(msg.contains(expected));
+            assert!(!msg.contains("private-content") && !msg.contains('['));
+        }
+    }
+
     #[test]
     fn qq_missing_session_suggests_device_check_only_for_missing_key() {
         let missing = |field| failure(MusicClientError::InvalidTencentLoginTokenField(field));

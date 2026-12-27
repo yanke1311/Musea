@@ -176,6 +176,11 @@ class PlaybackEngine private constructor(private val app: Application) {
         if (enabled) MuseaCore.restoreAccount(id) else MuseaCore.syncSources()
     }
 
+    fun setPlayableOnly(enabled: Boolean) = launch {
+        MuseaCore.library { it.setPlayableOnly(enabled) }
+        MuseaCore.playableOnly.value = enabled
+    }
+
     fun setCuratedMode(mode: String) = launch {
         MuseaCore.library { it.setCuratedMode(mode) }
         MuseaCore.curatedMode.value = mode

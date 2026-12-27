@@ -92,7 +92,10 @@ class HomeViewModel : ViewModel() {
 
     init {
         viewModelScope.launch {
-            combine(MuseaCore.active, MuseaCore.scopes, selected, refresh, MuseaCore.curatedMode) { ids,tags,scope,_,mode ->
+            val cacheScopes = combine(MuseaCore.scopes, MuseaCore.playableOnly) { tags, playable ->
+                tags.mapValues { MuseaCore.cacheScope(it.value, playable) }
+            }
+            combine(MuseaCore.active, cacheScopes, selected, refresh, MuseaCore.curatedMode) { ids,tags,scope,_,mode ->
                 Triple(ids,tags,scope to mode)
             }.collectLatest { (ids,tags,config) ->
                 val scope = config.first.takeIf { it in ids }.orEmpty()
@@ -124,7 +127,7 @@ class HomeViewModel : ViewModel() {
                         return JSONObject(musea.core.selectFeed(request.toString())).getJSONArray("rows").decodeRows()
                     }
                     val daily=mix("daily")
-                    if (daily.isNotEmpty()) state.update { it.copy(daily=daily) }
+                    state.update { it.copy(daily=daily) }
                     val lists=mix("recommend")
                     val artists=mix("artists")
                     state.update { it.copy(lists=lists.ifEmpty { it.lists }, artists=artists.ifEmpty { it.artists }) }
@@ -149,7 +152,7 @@ class HomeViewModel : ViewModel() {
                 if (ids.isEmpty()) { state.update { it.copy(loading = false) }; return@collectLatest }
                 round=history().optInt("round")
                 suspend fun accept(id:String,kind:String,items:List<SearchItem>?) {
-                    if(items.isNullOrEmpty()) return
+                    if(items == null || (items.isEmpty() && kind != "daily")) return
                     currentCoroutineContext().ensureActive()
                     sections["$id-$kind"]=items
                     publish()
@@ -197,11 +200,11 @@ class HomeViewModel : ViewModel() {
         }
     }
 
-    private fun Video.asItem() = SearchItem("bilibili",4u,bvid,"bilibili:$bvid:0",rawTitle,up,cover,duration)
+    private fun Video.asItem() = SearchItem("bilibili",4u,bvid,"bilibili:$bvid:0",rawTitle,up,cover,duration,0u)
     private suspend fun history() = runCatching { JSONObject(Settings.liveHistory()) }.getOrDefault(JSONObject())
     private fun stamp():String {
         val ids=MuseaCore.active.value
-        val tags=MuseaCore.scopes.value
+        val tags=lastScope
         if (ids.isEmpty() || ids.any { it !in tags }) return ""
         return ids.joinToString(":") { tags.getValue(it) } + ":" + selected.value + ":" + MuseaCore.curatedMode.value
     }

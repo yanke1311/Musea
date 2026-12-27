@@ -9,6 +9,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackTest {
+    @Test fun savingLoginImageDoesNotClaimAnAuthorizedAccount() {
+        val vm = app.musea.player.ui.sheets.LoginViewModel()
+        vm.albumResult(saved = false, opened = false)
+        assertTrue(vm.hint.contains("未能写入相册"))
+        vm.albumResult(saved = true, opened = false)
+        assertTrue(vm.hint.contains("手动打开网易云音乐"))
+        vm.albumResult(saved = true, opened = true)
+        assertTrue(vm.hint.contains("扫一扫"))
+        assertNull(vm.link)
+    }
+
     private val track = Track("bilibili", "BV1:5", "合集 · 晚风", "UP", "", "合集", null)
     private val first = Playback(PlayState.PLAYING, 1, 2, track, "", "", 0, 0, false, true, false)
 
@@ -20,7 +31,7 @@ class PlaybackTest {
     }
 
     @Test fun musicAndVideoKeysRemainIndependent() {
-        val song = SearchItem("netease", 0u, "42", "netease:42", "Song", "Artist", "", "")
+        val song = SearchItem("netease", 0u, "42", "netease:42", "Song", "Artist", "", "", 0u)
         val mv = song.copy(id = "mv:42", key = "netease:mv:42", kind = 4u)
         assertFalse(song.toTrack().toInfo().isMv)
         assertTrue(mv.toTrack().toInfo().isMv)

@@ -227,7 +227,7 @@ QVariantList toVideoRows(const rust::Vec<musea::SearchItem>& items) {
         rows.append(QVariantMap{{"id", id}, {"provider", provider}, {"kind", row.kind}, {"key", qstr(row.key)},
             {"bvid", provider == QStringLiteral("bilibili") ? id : QString()},
             {"title", qstr(row.title)}, {"author", qstr(row.author)}, {"cover", qstr(row.cover)},
-            {"duration", qstr(row.duration)}});
+            {"duration", qstr(row.duration)}, {"rank", row.rank}});
     }
     return rows;
 }
@@ -315,12 +315,19 @@ public slots:
         } catch (const rust::Error& e) { emit loginQrReady(attempt, {}, qstr(e.what())); }
     }
     void musicPoll(quint64 attempt) {
-        try { emit loginPollReady(attempt, qstr(api().music_poll(attempt)), {}); }
+        try {
+            const auto status = qstr(api().music_poll(attempt));
+            if (status == QStringLiteral("retry")) {
+                emit loginPollReady(attempt, QStringLiteral("waiting"), {});
+            } else {
+                emit loginPollReady(attempt, status, {});
+            }
+        }
         catch (const rust::Error& e) { emit loginPollReady(attempt, {}, qstr(e.what())); }
     }
     void publishMusicProfile(const QString& id) {
         for (const auto& row : api().accounts(rust::Str(""))) {
-            if (qstr(row.provider) == id) emit musicProfile(id, qstr(row.name), qstr(row.avatar));
+            if (qstr(row.provider) == id) emit musicProfile(id, qstr(row.name), qstr(row.avatar), qstr(row.membership));
         }
     }
     void restoreMusic(const QString& id) {
@@ -347,7 +354,7 @@ public slots:
         try {
             api().music_logout(rust::Str(id.toStdString()));
             publishCacheTags();
-            emit musicProfile(id, {}, {});
+            emit musicProfile(id, {}, {}, {});
             emit musicAccountChanged(0, id, {});
         } catch (const rust::Error& e) { emit musicAccountChanged(0, id, qstr(e.what())); }
     }
@@ -434,7 +441,7 @@ signals:
     void subtitlesReady(quint64 request, QVariantList rows, QString status, QString language, bool needsLogin);
     void catalogReady(quint64 request, QString id, QString kind, QVariantList rows, QString error);
     void cacheTagsReady(QVariantMap tags);
-    void musicProfile(QString id, QString name, QString avatar);
+    void musicProfile(QString id, QString name, QString avatar, QString membership);
     void musicAccountChanged(quint64 attempt, QString id, QString error);
     void loginQrReady(quint64 attempt, QString image, QString error);
     void loginPollReady(quint64 attempt, QString status, QString error);
@@ -592,8 +599,8 @@ public slots:
         try {
             (*library_)->sync_sources();
             emit providersReady(toProviderRows((*library_)->providers()), qstr((*library_)->preferred_name_provider()),
-                                qstr((*library_)->curated_mode()), qstr((*library_)->database_backup()), {});
-        } catch (const rust::Error& e) { emit providersReady({}, {}, {}, {}, qstr(e.what())); }
+                                qstr((*library_)->curated_mode()), (*library_)->playable_only(), qstr((*library_)->database_backup()), {});
+        } catch (const rust::Error& e) { emit providersReady({}, {}, {}, true, {}, qstr(e.what())); }
     }
 
     void configure(const QString& key, const QString& value) {
@@ -602,12 +609,13 @@ public slots:
             const auto bytes = value.toUtf8();
             const rust::Str input(bytes.constData(), bytes.size());
             if (key == "curated") (*library_)->set_curated_mode(input);
+            else if (key == "playableOnly") (*library_)->set_playable_only(value == "on");
             else if (key == "nickname") (*library_)->set_preferred_name_provider(input);
             else {
                 const auto id = key.toUtf8();
                 (*library_)->set_provider_enabled(rust::Str(id.constData(), id.size()), value == "on");
             }
-        } catch (const rust::Error& e) { emit providersReady({}, {}, {}, {}, qstr(e.what())); return; }
+        } catch (const rust::Error& e) { emit providersReady({}, {}, {}, true, {}, qstr(e.what())); return; }
         refreshProviders();
     }
 
@@ -697,7 +705,7 @@ public slots:
 
 signals:
     void partsReady(quint64 request, QVariantMap video, QVariantList rows, QString error);
-    void providersReady(QVariantList rows, QString nicknameProvider, QString curated, QString backup, QString error);
+    void providersReady(QVariantList rows, QString nicknameProvider, QString curated, bool playableOnly, QString backup, QString error);
     void recentReady(QVariantList rows);
     void initialized(QString error, float volume, int playOrder);
     void playOrderReady(int order, bool hasNext, bool hasPrevious, QString error);
@@ -855,6 +863,7 @@ class Controller final : public QObject {
     Q_PROPERTY(QString displayName READ displayName NOTIFY sourcesChanged)
     Q_PROPERTY(QVariantList recentRows MEMBER recentRows_ NOTIFY recentChanged)
     Q_PROPERTY(QString preferredNameProvider MEMBER preferredNameProvider_ NOTIFY sourcesChanged)
+    Q_PROPERTY(bool playableOnly MEMBER playableOnly_ NOTIFY sourcesChanged)
     Q_PROPERTY(QString curatedMode MEMBER curatedMode_ NOTIFY sourcesChanged)
     Q_PROPERTY(QString databaseBackup MEMBER backup_ NOTIFY sourcesChanged)
     Q_PROPERTY(bool biliActive MEMBER biliActive_ NOTIFY sourcesChanged)
@@ -929,7 +938,7 @@ public:
             emit recentChanged();
         });
         connect(worker, &RustWorker::providersReady, this, [this](const QVariantList& rows, const QString& preferred,
-                const QString& curated, const QString& backup, const QString& error) {
+                const QString& curated, bool playableOnly, const QString& backup, const QString& error) {
             if (!error.isEmpty()) { setMessage(error); return; }
             const auto before = activeAccounts();
             const bool wasActive = biliActive_;
@@ -961,7 +970,10 @@ public:
             }
             // 登录本身不代表插件已开放评论。没有评论能力时只显示本地编辑来信。
             listeningLetters_.setEnabled(false);
-            const bool sourcesChangedNow = before != activeAccounts();
+            const bool filterChanged = playableOnly_ != playableOnly;
+            playableOnly_ = playableOnly;
+            if (filterChanged) cachedHome_.clear();
+            const bool sourcesChangedNow = filterChanged || before != activeAccounts();
             if (sourcesChangedNow) {
 #ifndef NDEBUG
                 qDebug() << "[providers] active count" << activeAccounts().size();
@@ -1070,7 +1082,7 @@ public:
                 if (it.key() == "bilibili") continue;
                 for (const auto& kind : {"daily", "recommend", "artists"}) {
                     const auto section = cache_.loadSection("home-" + it.key() + "-" + kind);
-                    if (!section.rows.isEmpty() && section.seed == it.value().toString())
+                    if (!section.rows.isEmpty() && section.seed == catalogTag(it.key()))
                         cachedHome_.insert(QString::fromLatin1(kind) + ':' + it.key(), section.rows);
                 }
             }
@@ -1079,9 +1091,9 @@ public:
 #endif
             emit sourcesChanged();
         });
-        connect(search, &SearchWorker::musicProfile, this, [this](const QString& id, const QString& name, const QString& avatar) {
+        connect(search, &SearchWorker::musicProfile, this, [this](const QString& id, const QString& name, const QString& avatar, const QString& membership) {
             if (name.isEmpty()) profiles_.remove(id);
-            else profiles_.insert(id, {{"nickname", name}, {"avatar", avatar}});
+            else profiles_.insert(id, {{"nickname", name}, {"avatar", avatar}, {"membership", membership}});
         });
         connect(search, &SearchWorker::musicAccountChanged, this, [this](quint64 attempt, const QString&, const QString& error) {
             if (attempt && attempt != loginAttempt_) return;
@@ -1302,6 +1314,7 @@ public:
                 const auto profile = profiles_.value(id);
                 row["nickname"] = profile.value("nickname", row["name"]);
                 row["avatar"] = profile.value("avatar");
+                row["membership"] = profile.value("membership");
             }
             row["primary"] = id == preferredNameProvider_ && row["signedIn"].toBool() && row["enabled"].toBool();
             rows.append(row);
@@ -1376,12 +1389,17 @@ public:
 
     QVariantList bundledPicks() const { return toVideoRows(musea::starter_picks()); }
 
+    QString catalogTag(const QString& id) const {
+        const auto tag = cacheTags_.value(id).toString();
+        return tag.isEmpty() ? QString() : tag + (playableOnly_ ? ":playable" : ":all");
+    }
+
     Q_INVOKABLE void rememberHome(const QString& id, const QString& kind, const QVariantList& rows) {
         if (rows.isEmpty()) return;
         const bool live = id == "bilibili";
         if (live ? (kind != "home" && kind != "live")
                  : (kind != "daily" && kind != "recommend" && kind != "artists")) return;
-        const auto tag = live ? liveCacheTag() : cacheTags_.value(id).toString();
+        const auto tag = live ? liveCacheTag() : catalogTag(id);
         if (tag.isEmpty()) return;
         const auto name = "home-" + id + "-" + kind;
         const auto saved = rows.mid(0, 32);
@@ -2033,7 +2051,7 @@ private:
             const auto row = value.toMap();
             const auto id = row["id"].toString();
             if (id != "bilibili" && row["enabled"].toBool() && row["signedIn"].toBool() && cacheTags_.contains(id))
-                tag += ':' + cacheTags_.value(id).toString();
+                tag += ':' + catalogTag(id);
         }
         return tag.isEmpty() ? QString() : tag + ':' + curatedMode_;
     }
@@ -2296,6 +2314,7 @@ private:
     quint64 commentRequest_ = 0, partsRequest_ = 0;
     bool loginPolling_ = false;
     QVariantList discoveryRows_, providers_, recentRows_;
+    bool playableOnly_ = true;
     QString preferredNameProvider_, curatedMode_, backup_, currentKey_;
     bool biliActive_ = false;
     quint64 sourceGeneration_ = 0, lastRecentSession_ = 0, discoveryRequest_ = 0, searchRequest_ = 0;

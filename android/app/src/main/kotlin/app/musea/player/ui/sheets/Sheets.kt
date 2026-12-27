@@ -332,6 +332,7 @@ private fun SettingsSheet() {
     val providers by MuseaCore.providers.collectAsState()
     val profiles by MuseaCore.profiles.collectAsState()
     val preferred by MuseaCore.preferred.collectAsState()
+    val playableOnly by MuseaCore.playableOnly.collectAsState()
     val mode by MuseaCore.curatedMode.collectAsState()
     val actions = LocalActions.current
     LazyColumn(Modifier.heightIn(max = 520.dp), contentPadding = PaddingValues(bottom = 6.dp)) {
@@ -345,7 +346,7 @@ private fun SettingsSheet() {
                 if (plugin.enabled) {
                     val name = profiles[plugin.id]?.name
                     Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(if (plugin.signedIn) (name ?: plugin.name) + " · 账号管理 ›" else "扫码登录 ›",
+                        Text(if (plugin.signedIn) listOfNotNull(name ?: plugin.name, profiles[plugin.id]?.membership?.takeIf { it.isNotBlank() }, "账号管理 ›").joinToString(" · ") else "登录 ›",
                             style = textStyle(13, 500, color = LocalPalette.current.deep),
                             modifier = Modifier.weight(1f).plainClickable { actions.openSheet(Sheet.PlatformLogin(plugin.id)) }.padding(vertical = 12.dp))
                         if (plugin.signedIn) Text(if (plugin.id == preferred) "主显示账号" else "设为主显示",
@@ -361,6 +362,11 @@ private fun SettingsSheet() {
         }
 
         item(key = "g-play") { GroupLabel("播放") }
+        item(key = "playable") {
+            SettingRow("仅显示可完整播放的歌曲", listOf("关闭", "开启"), if (playableOnly) 1 else 0) {
+                engine.setPlayableOnly(it == 1)
+            }
+        }
         item(key = "order") {
             SettingRow("播放顺序", PlayOrder.entries.map { it.label }, state.playOrder.ordinal) { engine.setPlayOrder(PlayOrder.entries[it]) }
         }

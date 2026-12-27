@@ -107,6 +107,11 @@ Item {
         if (charts || !Object.keys(dataByKey).length && !Object.keys(jobs).length) refresh()
     }
     Component.onCompleted: {ready=true;refresh()}
+    readonly property bool playableOnly: controller.playableOnly ?? true
+    onPlayableOnlyChanged: if (ready) {
+        dataByKey = ({}); jobs = ({}); errors = ({})
+        Qt.callLater(refresh)
+    }
     onSourceKeyChanged: {filterId=""; if (charts) Qt.callLater(refresh)}
     onActiveKeyChanged: {
         if (!ready || charts) return
@@ -138,7 +143,7 @@ Item {
             catalog.jobs = pending
             catalog.errors = Object.assign({},catalog.errors,{[slot]:error})
             const home = ["daily","recommend","artists"].includes(kind)
-            if (home && (error || !rows.length)) return
+            if (home && (error || (!rows.length && kind !== "daily"))) return
             catalog.dataByKey = Object.assign({},catalog.dataByKey,{[slot]:rows})
             if (home && catalog.controller.rememberHome) catalog.controller.rememberHome(id,kind,rows)
             if (kind === "daily") {
@@ -180,7 +185,7 @@ Item {
             spacing: 12
             Label {
                 visible: catalog.charts
-                text: String(song.index+1).padStart(2,"0")
+                text: String(song.modelData.rank || song.index+1).padStart(2,"0")
                 color: song.index<3 ? theme.accentDeep : theme.text2
                 font.weight: Font.DemiBold
                 Layout.preferredWidth: 28

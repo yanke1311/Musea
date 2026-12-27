@@ -158,6 +158,7 @@ mod ffi {
     /// 搜索/推荐里的一条资源。`id` 是平台内资源 ID（B 站视频为 BV 号）；
     /// `key` 是可收藏的资源键（`provider:source_id`），不可收藏时为空。
     struct SearchItem {
+        rank: u32,
         provider: String,
         kind: u8,
         id: String,
@@ -203,6 +204,7 @@ mod ffi {
         provider: String,
         name: String,
         avatar: String,
+        membership: String,
         /// 用户可见的状态文案（未登录 / 登录中 / 已过期）；已登录为空。
         state: String,
         preferred: bool,
@@ -304,6 +306,8 @@ mod ffi {
         fn set_provider_enabled(self: &mut Library, id: &str, enabled: bool) -> Result<()>;
         fn preferred_name_provider(self: &Library) -> Result<String>;
         fn set_preferred_name_provider(self: &Library, id: &str) -> Result<()>;
+        fn playable_only(self: &Library) -> bool;
+        fn set_playable_only(self: &Library, enabled: bool) -> Result<()>;
         fn curated_mode(self: &Library) -> Result<String>;
         fn set_curated_mode(self: &Library, mode: &str) -> Result<()>;
     }
@@ -399,6 +403,7 @@ fn video_rows(items: Vec<search::Item>) -> Vec<ffi::SearchItem> {
     items.into_iter().map(|row| {
         let key = TrackKey::new(provider::ids::BILIBILI, bilibili::episode_id(&row.bvid, 0)).to_string();
         ffi::SearchItem {
+            rank: 0,
             provider: provider::ids::BILIBILI.to_owned(),
             kind: ResourceKind::Video.code(),
             key,
@@ -423,6 +428,7 @@ fn video_rows_from(page: provider::SearchPage) -> Vec<ffi::SearchItem> {
             String::new()
         };
         ffi::SearchItem {
+            rank: 0,
             provider: row.provider.clone(),
             kind: row.kind.code(),
             id: row.id.clone(),
@@ -540,6 +546,9 @@ impl VideoSearch {
 
     pub fn music_login(&mut self, id: &str, attempt: u64) -> Result<String, Error> {
         self.runtime.block_on(self.catalog.begin(id, attempt, &self.providers))
+    }
+    pub fn authorization_url(&self, attempt: u64) -> Option<String> {
+        self.catalog.authorization_url(attempt)
     }
     pub fn music_poll(&mut self, attempt: u64) -> Result<String, Error> {
         self.runtime.block_on(self.catalog.poll(attempt, &self.providers))
@@ -661,6 +670,7 @@ impl VideoSearch {
                 provider: status.info.id.to_owned(),
                 name,
                 avatar,
+                membership: self.providers.membership_label(status.info.id),
                 state: account_state_label(&status.account),
                 preferred: primary.is_some_and(|p| p.info().id == status.info.id),
             }
@@ -934,6 +944,8 @@ impl Library {
     }
     fn preferred_name_provider(&self) -> Result<String, Error> { self.inner.preferred_name_provider() }
     fn set_preferred_name_provider(&self, id: &str) -> Result<(), Error> { self.inner.set_preferred_name_provider(id) }
+    fn playable_only(&self) -> bool { self.inner.playable_only() }
+    fn set_playable_only(&self, enabled: bool) -> Result<(), Error> { self.inner.set_playable_only(enabled) }
     fn curated_mode(&self) -> Result<String, Error> { self.inner.curated_mode() }
     fn set_curated_mode(&self, mode: &str) -> Result<(), Error> { self.inner.set_curated_mode(mode) }
 }

@@ -8,7 +8,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CatalogTest {
-    private fun row(i: Int) = SearchItem("netease",4u,"mv:$i","netease:mv:$i","测试$i (Live)","歌手$i","","4:00")
+    private fun row(i: Int) = SearchItem("netease",4u,"mv:$i","netease:mv:$i","测试$i (Live)","歌手$i","","4:00",0u)
 
     @Test fun rustSelectorAndAndroidCacheUseTheSameIdentity() = runBlocking {
         val items = List(36, ::row)

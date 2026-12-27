@@ -1,3 +1,7 @@
 [workspace]
 members = ["core", "bindings/android"]
+exclude = ["third_party/netease-qq-music-api"]
 resolver = "3"
+
+[patch.crates-io]
+netease-qq-music-api = { path = "third_party/netease-qq-music-api" }

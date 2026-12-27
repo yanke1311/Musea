@@ -142,6 +142,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    sourceSets.getByName("main").assets.srcDir(rustRoot.resolve("third_party/licenses"))
+
     buildFeatures {
         buildConfig = true
         compose = true

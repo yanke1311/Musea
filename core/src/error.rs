@@ -53,7 +53,12 @@ impl Error {
             Error::PermissionDenied => "当前歌曲需要相应权限才能播放".into(),
             Error::PreviewOnly => "当前歌曲仅支持试听".into(),
             Error::Unsupported(reason) => reason.clone(),
-            Error::Network(reason) => format!("网络请求失败：{reason}"),
+            Error::Network(reason) => {
+                // 传输分类供内部重试使用，界面只展示具体原因。
+                let detail = reason.strip_prefix('[').and_then(|s| s.split_once("] "))
+                    .map_or(reason.as_str(), |(_, detail)| detail);
+                format!("网络请求失败：{detail}")
+            }
             Error::Storage(reason) => format!("本地数据读写失败：{reason}（原数据已保留）"),
             Error::Internal(reason) => format!("内部错误：{reason}"),
         }

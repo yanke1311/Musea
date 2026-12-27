@@ -130,6 +130,8 @@ Item {
         ready = true
         Qt.callLater(start)
     }
+    readonly property bool playableOnly: controller.playableOnly ?? true
+    onPlayableOnlyChanged: if (ready) invalidate()
     onScopeChanged: if (ready) invalidate()
     onModeChanged: if (ready) invalidate()
     onFullChanged: if (ready) invalidate(false)

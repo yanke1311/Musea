@@ -212,6 +212,7 @@ impl Engine {
             .map(|id| store.provider_enabled(id).map(|value| (id.to_owned(), value)))
             .collect::<Result<_, _>>()?;
         providers.set_enabled_map(&enabled);
+        providers.set_playable_only(store.playable_only()?);
         session.set_sources(providers.active().iter().filter(|p| p.info().has(provider::Capability::Playback)).map(|p| p.info().id.to_owned()).collect());
 
         Ok(Self {
@@ -297,6 +298,14 @@ impl Engine {
     /// 音乐现场的内置精品补充策略。
     pub fn curated_mode(&self) -> Result<String, Error> { self.store.curated_mode() }
 
+    pub fn playable_only(&self) -> bool { self.providers.playable_only() }
+
+    pub fn set_playable_only(&self, enabled: bool) -> Result<(), Error> {
+        self.store.set_playable_only(enabled)?;
+        self.providers.set_playable_only(enabled);
+        Ok(())
+    }
+
     pub fn set_curated_mode(&self, mode: &str) -> Result<(), Error> { self.store.set_curated_mode(mode) }
 
     /// 平台接口请求的公共部分：地址、Referer 与查询参数；超时与取消由调用方按场景附加。
@@ -376,8 +385,8 @@ impl Engine {
             duplicate_count: session.duplicate_entries().len() as u64,
             stop,
             clear_current,
-            has_next: session.has_next(),
-            has_previous: session.has_previous(),
+            has_next: session.neighbor(1, |key| self.providers.can_advance_to(key)).is_some(),
+            has_previous: session.neighbor(-1, |key| self.providers.can_advance_to(key)).is_some(),
         }
     }
 
@@ -413,8 +422,8 @@ impl Engine {
             source,
             message: pb.message,
             resume_ms,
-            has_next: session.has_next(),
-            has_previous: session.has_previous(),
+            has_next: session.neighbor(1, |key| self.providers.can_advance_to(key)).is_some(),
+            has_previous: session.neighbor(-1, |key| self.providers.can_advance_to(key)).is_some(),
             recovering: pb.state == PlayState::Loading && self.recovery.started.is_some(),
             recovery_remaining_ms: self.recovery.started.map_or(0, |start| {
                 RECOVERY_BUDGET.saturating_sub(self.recovery.spent + start.elapsed()).as_millis() as u64
@@ -606,11 +615,13 @@ impl Engine {
     }
 
     pub fn next(&mut self) -> Result<PlaybackView, Error> {
-        self.transition(|state| Ok(state.next()))
+        let providers = self.providers.clone();
+        self.transition(|state| Ok(state.navigate(1, |key| providers.can_advance_to(key))))
     }
 
     pub fn previous(&mut self) -> Result<PlaybackView, Error> {
-        self.transition(|state| Ok(state.previous()))
+        let providers = self.providers.clone();
+        self.transition(|state| Ok(state.navigate(-1, |key| providers.can_advance_to(key))))
     }
 
     pub fn retry(&mut self) -> Result<PlaybackView, Error> {
@@ -810,7 +821,8 @@ impl Engine {
         {
             return self.report_failure(session, FailureKind::Interrupted, "stream interrupted", position_ms, generation);
         }
-        self.transition(|state| Ok(state.on_ended(session)))
+        let providers = self.providers.clone();
+        self.transition(|state| Ok(state.on_ended_if(session, |key| providers.can_advance_to(key))))
     }
 
     /// 进度持续正常推进达阈值后，重新获得完整的恢复额度。暂停期间的间隔不计入。
@@ -849,7 +861,8 @@ impl Engine {
     }
 
     pub fn ended(&mut self, session: u64) -> Result<PlaybackView, Error> {
-        self.transition(|state| Ok(state.on_ended(session)))
+        let providers = self.providers.clone();
+        self.transition(|state| Ok(state.on_ended_if(session, |key| providers.can_advance_to(key))))
     }
 
     pub fn save_playlist(&self, name: &str) -> Result<i64, Error> {
@@ -967,10 +980,10 @@ impl Engine {
     }
 
     pub fn has_next(&self) -> Result<bool, Error> {
-        Ok(self.session.has_next())
+        Ok(self.session.neighbor(1, |key| self.providers.can_advance_to(key)).is_some())
     }
     pub fn has_previous(&self) -> Result<bool, Error> {
-        Ok(self.session.has_previous())
+        Ok(self.session.neighbor(-1, |key| self.providers.can_advance_to(key)).is_some())
     }
 
     /// 进度回执必须携带会话号：迟到的旧回执不得覆盖新条目的进度。

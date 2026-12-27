@@ -260,7 +260,7 @@ impl Session {
         }
     }
 
-    fn neighbor(&self, delta: isize) -> Option<u64> {
+    pub(crate) fn neighbor(&self, delta: isize, allowed: impl Fn(&TrackKey) -> bool) -> Option<u64> {
         let len = self.queue.len();
         if len < 2 { return None; }
         let shuffled = self.play_order == PlayOrder::Shuffle;
@@ -282,25 +282,21 @@ impl Session {
                 let id = self.shuffled_ids.get(at)?;
                 self.queue.iter().find(|row| row.entry_id == *id)?
             } else { &self.queue[at] };
-            if self.visible(&row.track) { return Some(row.entry_id); }
+            if self.visible(&row.track) && allowed(&row.track.key) { return Some(row.entry_id); }
         }
         None
     }
 
-    pub fn has_next(&self) -> bool { self.neighbor(1).is_some() }
-    pub fn has_previous(&self) -> bool { self.neighbor(-1).is_some() }
+    pub fn has_next(&self) -> bool { self.neighbor(1, |_| true).is_some() }
+    pub fn has_previous(&self) -> bool { self.neighbor(-1, |_| true).is_some() }
 
     /// 手动切歌：旧会话失效。边界返回无操作（界面按 has_next/has_previous 禁用按钮；
     /// 即使导航标志陈旧导致误点，也不得把正在播放的曲目停掉）。
-    pub fn next(&mut self) -> Intent {
-        match self.neighbor(1) {
-            Some(id) => self.begin(id, false),
-            None => Intent::None,
-        }
-    }
+    pub fn next(&mut self) -> Intent { self.navigate(1, |_| true) }
+    pub fn previous(&mut self) -> Intent { self.navigate(-1, |_| true) }
 
-    pub fn previous(&mut self) -> Intent {
-        match self.neighbor(-1) {
+    pub(crate) fn navigate(&mut self, delta: isize, allowed: impl Fn(&TrackKey) -> bool) -> Intent {
+        match self.neighbor(delta, allowed) {
             Some(id) => self.begin(id, false),
             None => Intent::None,
         }
@@ -380,13 +376,17 @@ impl Session {
 
     /// 曲终只消费当前会话，随后按播放顺序从目标曲目的开头播放。
     pub fn on_ended(&mut self, session: u64) -> Intent {
+        self.on_ended_if(session, |_| true)
+    }
+
+    pub(crate) fn on_ended_if(&mut self, session: u64, allowed: impl Fn(&TrackKey) -> bool) -> Intent {
         if !self.is_current(session) || self.state == PlayState::Failed {
             return Intent::None;
         }
         let next = match self.play_order {
             PlayOrder::RepeatOne => self.current,
             PlayOrder::RepeatAll if self.visible_queue().take(2).count() == 1 => self.current,
-            _ => self.neighbor(1),
+            _ => self.neighbor(1, allowed),
         };
         match next {
             Some(id) => self.begin(id, false),
@@ -461,6 +461,18 @@ mod tests {
         assert_eq!(s.playback().state, PlayState::Loading);
         assert_eq!(s.playback().session, s2);
         assert!(s.playback().message.is_empty());
+    }
+
+    #[test]
+    fn restricted_tracks_stay_in_queue_but_are_skipped_on_advance() {
+        let mut session = Session::new();
+        let entries = session.enqueue(vec![track(1), track(2), track(3)]);
+        let (id, _) = start(session.play_entry(entries[0].entry_id).unwrap());
+        let blocked = &entries[1].track.key;
+        let (_, next) = start(session.on_ended_if(id, |key| key != blocked));
+        assert_eq!(next, entries[2].entry_id);
+        assert_eq!(session.queue().len(), 3);
+        assert_eq!(session.neighbor(-1, |key| key != blocked), Some(entries[0].entry_id));
     }
 
     #[test]

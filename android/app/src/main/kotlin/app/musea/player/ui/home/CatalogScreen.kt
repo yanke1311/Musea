@@ -128,9 +128,11 @@ internal fun CatalogScreen(title:String, playlist:SearchItem?, music:List<String
     var charts by remember(id){mutableStateOf(emptyList<SearchItem>())}
     var chart by remember(id){mutableStateOf(playlist)}
     var tracks by remember(id,chart?.id){mutableStateOf(emptyList<SearchItem>())}
+    var empty by remember(id, chart?.id) { mutableStateOf(false) }
     var failed by remember(id){mutableStateOf(false)}
     var reload by remember {mutableIntStateOf(0)}
-    val scope = MuseaCore.scopes.collectAsState().value[id].orEmpty()
+    val scope = MuseaCore.cacheScope(MuseaCore.scopes.collectAsState().value[id].orEmpty(),
+        MuseaCore.playableOnly.collectAsState().value)
     val list=rememberLazyListState()
     LaunchedEffect(id,reload,scope) {
         if(playlist!=null)return@LaunchedEffect
@@ -147,6 +149,7 @@ internal fun CatalogScreen(title:String, playlist:SearchItem?, music:List<String
     }
     LaunchedEffect(id,chart?.id,reload,scope) {
         val target=chart ?: return@LaunchedEffect
+        empty=false
         failed=false
         list.scrollToItem(0)
         val kind=if(playlist==null)CatalogKind.CHART else CatalogKind.PLAYLIST
@@ -154,7 +157,8 @@ internal fun CatalogScreen(title:String, playlist:SearchItem?, music:List<String
         val tag=scope.takeIf { it.isNotEmpty() }?.let { it+":"+target.id }.orEmpty()
         tracks=HomeCache.read(id,cacheKey,tag)
         val incoming=optional {MuseaCore.catalog {it.catalog(id,kind,target.id)}}
-        if(!incoming.isNullOrEmpty()){
+        if(incoming != null){
+            empty=incoming.isEmpty()
             tracks=incoming
             HomeCache.save(id,cacheKey,tag,incoming)
         }else failed=true
@@ -181,10 +185,11 @@ internal fun CatalogScreen(title:String, playlist:SearchItem?, music:List<String
                 }
             }
             if(failed)item {Text("暂时无法刷新，点击重试",Modifier.padding(20.dp).plainClickable {reload++},style=textStyle(13,color=Ink.Sub))}
-            if(tracks.isEmpty()&&!failed)item {LoadingRows(8)}
+            if(empty)item { Text("当前账号暂无可展示歌曲", Modifier.padding(20.dp), style=textStyle(13,color=Ink.Sub)) }
+            else if(tracks.isEmpty()&&!failed)item {LoadingRows(8)}
             else {
                 item {PlayAll(tracks)}
-                itemsIndexed(tracks){i,row-> CatalogRow(row,i+1)}
+                itemsIndexed(tracks){i,row-> CatalogRow(row,row.rank.toInt().takeIf { it > 0 } ?: (i+1))}
             }
         }
     }

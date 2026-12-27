@@ -27,7 +27,7 @@ import java.util.concurrent.Executors
  * 目录请求独立执行，Rust 注册表共享有效会话。
  */
 object MuseaCore {
-    data class Account(val name: String = "", val face: String = "")
+    data class Account(val name: String = "", val face: String = "", val membership: String = "")
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "musea-core").apply { isDaemon = true }
     }
@@ -48,6 +48,10 @@ object MuseaCore {
     val preferred = MutableStateFlow("")
     val account = MutableStateFlow(Account())
     val providers = MutableStateFlow<List<musea.core.ProviderStatus>>(emptyList())
+    val playableOnly = MutableStateFlow(true)
+    fun cacheScope(tag: String, filtered: Boolean) =
+        if (tag.isBlank()) "" else "$tag:${if (filtered) "playable" else "all"}"
+
     val curatedMode = MutableStateFlow("light")
     val accountNotice = MutableStateFlow("")
     val restoring = MutableStateFlow(true)
@@ -55,6 +59,7 @@ object MuseaCore {
     suspend fun syncSources() = library { lib ->
         lib.syncSources()
         providers.value = lib.providers()
+        playableOnly.value = lib.playableOnly()
         curatedMode.value = lib.curatedMode()
         val available = providers.value.filter { it.active }.map { it.id }
         if (available != active.value) liked.value = lib.favorites().map { it.key }.toSet()
@@ -101,7 +106,7 @@ object MuseaCore {
 
     private fun profile(id: String, client: VideoSearch) {
         val row = client.accounts(id).first { it.provider == id }
-        profiles.update { it + (id to Account(row.name, row.avatar)) }
+        profiles.update { it + (id to Account(row.name, row.avatar, row.membership)) }
     }
 
     suspend fun restoreAccount(id: String) = withContext(background) {
@@ -121,7 +126,11 @@ object MuseaCore {
                 } finally { saved.fill(0) }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                accountNotice.value = "上次登录未恢复，请检查网络或重新扫码"
+                accountNotice.value = when (e) {
+                    is musea.core.MuseaException -> "恢复登录失败：" + e.userText()
+                    is java.security.GeneralSecurityException -> "系统密钥库无法解密上次的登录凭证"
+                    else -> "读取上次登录状态失败"
+                }
             } finally {
                 syncSources()
                 // 恢复期间允许预读缓存，验证失败后必须撤回该来源。
@@ -140,9 +149,14 @@ object MuseaCore {
                     sessions.getValue(id).save(saved)
                     scopes.update { it + (id to musea.core.savedCacheTag(id, saved)) }
                     accountNotice.value = ""
-                } catch (_: Exception) {
+                } catch (e: Exception) {
                     scopes.update { it - id }
-                    accountNotice.value = "登录未保存，仅本次运行有效"
+                    val reason = when (e) {
+                        is java.security.GeneralSecurityException -> "系统密钥库加密失败"
+                        is java.io.IOException -> "写入本地凭证文件失败"
+                        else -> "凭证保存失败"
+                    }
+                    accountNotice.value = "$reason，仅本次运行有效"
                 } finally { saved.fill(0) }
                 if (id == "bilibili") lastCaptions = null
             }

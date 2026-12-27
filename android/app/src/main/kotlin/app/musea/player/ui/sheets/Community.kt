@@ -1,9 +1,11 @@
 package app.musea.player.ui.sheets
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.util.Base64
+import android.content.Intent
+import androidx.core.net.toUri
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.asImageBitmap
 import app.musea.player.core.providerName
 import androidx.compose.foundation.Canvas
@@ -26,8 +28,6 @@ import app.musea.player.ui.*
 import app.musea.player.ui.components.*
 import app.musea.player.ui.theme.Ink
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import musea.core.Reply
@@ -43,63 +43,72 @@ internal fun LoginSheet(provider: String = "bilibili") {
     val name = account.name
     val notice by MuseaCore.accountNotice.collectAsState()
     val scope = rememberCoroutineScope()
-    var attempt by remember { mutableLongStateOf(0L) }
-    var qr by remember { mutableStateOf<Bitmap?>(null) }
-    var hint by remember { mutableStateOf("请使用$platform App 扫码确认") }
-    LaunchedEffect(attempt) {
-        if (attempt == 0L) return@LaunchedEffect
-        val id = attempt
-        try {
-            qr = null
-            hint = "正在生成二维码…"
-            qr = MuseaCore.search { client ->
-                if (provider == "bilibili") {
-                    val code = client.loginCode(id)
-                    val side = code.size + 8
-                    val pixels = IntArray(side * side) { android.graphics.Color.WHITE }
-                    code.cells.forEachIndexed { i, cell ->
-                        if (cell.toInt() != 0) pixels[(4 + i / code.size) * side + 4 + i % code.size] = android.graphics.Color.BLACK
-                    }
-                    Bitmap.createBitmap(pixels, side, side, Bitmap.Config.ARGB_8888)
-                } else {
-                    val bytes = Base64.decode(client.musicLogin(provider, id).substringAfter(','), Base64.DEFAULT)
-                    requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
-                }
-            }
-            hint = "请用$platform App 扫码"
-            while (true) {
-                // QQ 的 status 已阻塞等待 WebSocket 事件，尽快订阅并消费授权结果。
-                if (provider != "qqmusic") delay(2000)
-                when (MuseaCore.search { if (provider == "bilibili") it.pollLogin(id) else it.musicPoll(id) }) {
-                    "scanned" -> hint = "请在$platform App 确认登录"
-                    "expired" -> { hint = "二维码已过期"; break }
-                    "confirmed" -> {
-                        MuseaCore.confirmLogin(id, provider)
-                        break
-                    }
-                }
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            hint = e.userText()
-        } finally {
-            if (attempt == id) qr = null
-            withContext(NonCancellable) { runCatching { MuseaCore.search { it.cancelLogin(id) } } }
-            if (attempt == id) attempt = 0
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val activity = androidx.activity.compose.LocalActivity.current
+    val login = androidx.lifecycle.viewmodel.compose.viewModel<LoginViewModel>(key = "login-$provider")
+    val qr = login.qr
+    val netease = provider == "netease"
+    var saving by remember { mutableStateOf(false) }
+    val hint = login.hint.ifBlank {
+        if (netease) "请使用网易云音乐「扫一扫」识别二维码并确认登录"
+        else if (provider == "bilibili") "请使用哔哩哔哩 App 扫码确认"
+        else "本机打开授权页，或使用另一台设备扫码"
+    }
+    androidx.lifecycle.compose.LifecycleResumeEffect(login) {
+        login.resumed.value = true
+        onPauseOrDispose { login.resumed.value = false }
+    }
+    DisposableEffect(login) {
+        onDispose { if (activity?.isChangingConfigurations != true) login.close() }
+    }
+    fun openAuthorization(preferApp: Boolean) {
+        val uri = login.link?.toUri() ?: return
+        val intent = Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
+            .addFlags(Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+        val app = "com.tencent.qqmusic"
+        if (preferApp && runCatching { context.startActivity(Intent(intent).setPackage(app)) }.isSuccess) {
+            return
+        }
+        if (runCatching { context.startActivity(intent) }.isFailure) {
+            login.openFailed()
+        }
+    }
+    LaunchedEffect(login.handoff) {
+        if (login.handoff) {
+            login.handoff = false
+            openAuthorization(true)
         }
     }
     MuseaSheet(dismiss) {
         SheetHeader("$platform · 账号")
-        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
             qr?.let { bitmap ->
                 Image(bitmap.asImageBitmap(), "扫码登录", Modifier.size(220.dp).background(Color.White),
                     filterQuality = androidx.compose.ui.graphics.FilterQuality.None)
-                val context = androidx.compose.ui.platform.LocalContext.current
-                if (android.os.Build.VERSION.SDK_INT >= 29) ActionPill("保存二维码到相册") {
-                    scope.launch {
-                        val ok = withContext(kotlinx.coroutines.Dispatchers.IO) { saveLoginImage(context, bitmap) }
-                        actions.toast(if (ok) "已保存，请登录后删除二维码" else "保存失败")
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    if (netease) {
+                        Text("本机登录请用网易云扫一扫从相册选图，确认后返回。登录后请删除二维码。",
+                            Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
+                            style = textStyle(13, color = Ink.Sub))
+                    }
+                    val label = if (netease) "保存二维码并打开网易云" else "保存二维码到相册"
+                    ActionPill(if (saving) "正在保存…" else label, netease) {
+                        if (!saving) scope.launch {
+                            saving = true
+                            try {
+                                val ok = withContext(kotlinx.coroutines.Dispatchers.IO) { saveLoginImage(context, bitmap) }
+                                if (bitmap !== login.qr) return@launch
+                                if (netease) {
+                                    val opened = ok && runCatching {
+                                        val intent = context.packageManager.getLaunchIntentForPackage("com.netease.cloudmusic")
+                                        context.startActivity(requireNotNull(intent))
+                                    }.isSuccess
+                                    login.albumResult(ok, opened)
+                                } else actions.toast(if (ok) "已保存，请登录后删除二维码" else "保存失败")
+                            } finally {
+                                saving = false
+                            }
+                        }
                     }
                 }
             }
@@ -123,7 +132,19 @@ internal fun LoginSheet(provider: String = "bilibili") {
                         actions.toast(e.userText())
                     }
                 }
-            } else ActionPill(if (attempt == 0L) "扫码登录" else "刷新二维码", true) { attempt = android.os.SystemClock.elapsedRealtime() }
+            } else Row(horizontalArrangement = Arrangement.Center) {
+                if (provider == "qqmusic" && !login.busy) {
+                    ActionPill("打开 QQ 音乐", true) { login.start(provider, true) }
+                }
+                if (provider == "qqmusic" && login.link != null) {
+                    ActionPill("打开授权页", true) { openAuthorization(false) }
+                }
+                if (!login.busy || qr != null) {
+                    ActionPill(if (qr == null) "扫码登录" else "刷新二维码", provider != "qqmusic" && qr == null) {
+                        login.start(provider, false)
+                    }
+                }
+            }
         }
     }
 }

@@ -119,7 +119,10 @@ fun MuseaRoot(engine: PlaybackEngine, prefs: Prefs, searchVm: SearchViewModel) {
     val palette = remember(prefs.family, prefs.tone) { MuseaPalette.of(prefs.family, prefs.tone) }
     var tab by rememberSaveable { mutableStateOf(Tab.HOME) }
     var playerOpen by rememberSaveable { mutableStateOf(false) }
-    var sheet by remember { mutableStateOf<Sheet?>(null) }
+    var sheet by rememberSaveable(stateSaver = androidx.compose.runtime.saveable.Saver<Sheet?, String>(
+        save = { if (it == Sheet.Login) "bilibili" else (it as? Sheet.PlatformLogin)?.provider },
+        restore = { Sheet.PlatformLogin(it) },
+    )) { mutableStateOf<Sheet?>(null) }
     var notice by remember { mutableStateOf<Notice?>(null) }
     var noticeId by remember { mutableLongStateOf(0L) }
     /** 正在查这个视频有没有多个分 P，这时给一个「正在打开」的提示。 */
@@ -300,7 +303,8 @@ private fun MainPage(
     onOpenPlayer: () -> Unit,
 ) {
     val active by app.musea.player.core.MuseaCore.active.collectAsStateWithLifecycle()
-    LaunchedEffect(active) { searchVm.sourcesChanged(active) }
+    val playableOnly by app.musea.player.core.MuseaCore.playableOnly.collectAsStateWithLifecycle()
+    LaunchedEffect(active, playableOnly) { searchVm.sourcesChanged(active, playableOnly) }
     val tabState = rememberSaveableStateHolder()
     Column(Modifier.fillMaxSize().statusBarsPadding().imePadding()) {
         Box(Modifier.weight(1f)) {

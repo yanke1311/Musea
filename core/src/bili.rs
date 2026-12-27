@@ -79,7 +79,8 @@ impl BiliSession {
                 self.confirmed = Some((attempt, cookie, name, face));
                 Ok("confirmed".into())
             }
-            _ => Err(Error::Network("B 站返回了未知的扫码状态，请刷新二维码".into())),
+            Some(_) => Err(Error::Unsupported("B 站未确认登录，请刷新二维码后重试".into())),
+            None => Err(Error::Network("B 站扫码响应中没有状态码".into())),
         }
     }
 

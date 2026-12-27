@@ -651,6 +651,15 @@ impl Store {
         Ok(self.get_meta("discovery.live.curated_mode")?.unwrap_or_else(|| "light".into()))
     }
 
+    pub fn playable_only(&self) -> Result<bool, Error> {
+        Ok(self.get_meta("discovery.playable_only")?.as_deref() != Some("off"))
+    }
+
+    pub fn set_playable_only(&self, enabled: bool) -> Result<(), Error> {
+        self.write_guard()?;
+        self.put_meta("discovery.playable_only", if enabled { "on" } else { "off" })
+    }
+
     pub fn set_curated_mode(&self, mode: &str) -> Result<(), Error> {
         self.write_guard()?;
         if !matches!(mode, "light" | "fallback" | "off") { return Err(Error::InvalidInput); }

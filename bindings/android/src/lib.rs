@@ -183,11 +183,12 @@ pub struct SearchItem {
     pub cover: String,
     /// 平台给出的格式化时长（如 "2:42:02"），不是秒数。
     pub duration: String,
+    pub rank: u32,
 }
 
 impl From<musea_core::SearchItem> for SearchItem {
     fn from(value: musea_core::SearchItem) -> Self {
-        Self { provider: value.provider, kind: value.kind, id: value.id, key: value.key, title: value.title, author: value.author, cover: value.cover, duration: value.duration }
+        Self { provider: value.provider, kind: value.kind, id: value.id, key: value.key, title: value.title, author: value.author, cover: value.cover, duration: value.duration, rank: value.rank }
     }
 }
 
@@ -212,12 +213,13 @@ pub struct AccountRow {
     pub avatar: String,
     /// 用户可见的状态文案（未登录 / 登录中 / 已过期）；已登录为空。
     pub state: String,
+    pub membership: String,
     pub preferred: bool,
 }
 
 impl From<musea_core::AccountRow> for AccountRow {
     fn from(value: musea_core::AccountRow) -> Self {
-        Self { provider: value.provider, name: value.name, avatar: value.avatar, state: value.state, preferred: value.preferred }
+        Self { provider: value.provider, name: value.name, avatar: value.avatar, state: value.state, membership: value.membership, preferred: value.preferred }
     }
 }
 
@@ -608,6 +610,16 @@ impl PlayerLibrary {
     }
 
     #[uniffi::method]
+    pub fn playable_only(&self) -> Result<bool, MuseaError> {
+        Ok(self.lock()?.playable_only())
+    }
+
+    #[uniffi::method]
+    pub fn set_playable_only(&self, enabled: bool) -> Result<(), MuseaError> {
+        Ok(self.lock()?.set_playable_only(enabled)?)
+    }
+
+    #[uniffi::method]
     pub fn curated_mode(&self) -> Result<String, MuseaError> {
         Ok(self.lock()?.curated_mode()?)
     }
@@ -696,7 +708,7 @@ pub fn starter_picks() -> Vec<SearchItem> {
         kind: musea_core::provider::ResourceKind::Video.code(),
         id: row.bvid.clone(),
         key: CoreTrackKey::new(musea_core::provider::ids::BILIBILI, bilibili::episode_id(&row.bvid, 0)).to_string(),
-        title: row.title, author: row.author, cover: row.cover, duration: row.duration,
+        title: row.title, author: row.author, cover: row.cover, duration: row.duration, rank: 0,
     }).collect()
 }
 
@@ -816,6 +828,10 @@ impl VideoSearch {
     pub fn music_login(&self, id:String, attempt:i64) -> Result<String, MuseaError> {
         Ok(self.lock()?.music_login(&id,attempt as u64)?)
     }
+    pub fn authorization_url(&self, attempt: i64) -> Result<Option<String>, MuseaError> {
+        Ok(self.lock()?.authorization_url(attempt as u64))
+    }
+
     pub fn music_poll(&self, attempt:i64) -> Result<String, MuseaError> {
         Ok(self.lock()?.music_poll(attempt as u64)?)
     }

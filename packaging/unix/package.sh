@@ -8,11 +8,13 @@ if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; th
     exit 1
 fi
 
-case "$(uname -s):$(uname -m)" in
+arch=${2:-$(uname -m)}
+[[ "$arch" != x64 ]] || arch=x86_64
+case "$(uname -s):$arch" in
     Linux:x86_64) platform=linux-x64; extension=tar.gz ;;
     Darwin:arm64) platform=macos-arm64; extension=dmg ;;
     Darwin:x86_64) platform=macos-x64; extension=dmg ;;
-    *) echo "Unsupported release platform: $(uname -sm)" >&2; exit 1 ;;
+    *) echo "Unsupported release platform: $(uname -s) $arch" >&2; exit 1 ;;
 esac
 
 name="Musea-$version-$platform"
@@ -41,7 +43,7 @@ if [[ "$platform" == linux-* ]]; then
 else
     app="$stage/Musea.app"
     test -x "$app/Contents/MacOS/Musea"
-    lipo "$app/Contents/MacOS/Musea" -verify_arch "$(uname -m)"
+    lipo "$app/Contents/MacOS/Musea" -verify_arch "$arch"
     codesign --force --deep --sign - "$app"
     codesign --verify --deep --strict "$app"
     ln -s /Applications "$stage/Applications"

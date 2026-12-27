@@ -45,6 +45,7 @@ fn parse(id: &str, rows: &Value) -> Vec<ffi::SearchItem> {
             let seconds = r["duration"].as_u64().unwrap_or(0) / if qq { 1 } else { 1000 };
             let source_id = format!("mv:{vid}");
             Some(ffi::SearchItem {
+                rank: 0,
                 provider: id.into(),
                 kind: ResourceKind::Video.code(),
                 key: format!("{id}:{source_id}"),
